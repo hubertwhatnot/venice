@@ -3,6 +3,7 @@ package com.linkedin.venice.pubsub.adapter.kafka;
 import static com.linkedin.venice.pubsub.adapter.kafka.ApacheKafkaUtils.KAFKA_SSL_MANDATORY_CONFIGS;
 import static com.linkedin.venice.pubsub.adapter.kafka.producer.ApacheKafkaProducerConfig.KAFKA_PRODUCER_CONFIG_PREFIXES;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertThrows;
@@ -80,6 +81,35 @@ public class ApacheKafkaUtilsTest {
     assertEquals(filteredConfig.get("sasl.jaas.config"), SASL_JAAS_CONFIG);
     assertEquals(filteredConfig.get("sasl.mechanism"), SASL_MECHANISM);
     assertEquals(filteredConfig.get("security.protocol"), "SASL_SSL");
+  }
+
+  @Test
+  public void testSaslSslDoesNotRequireKeystoreConfig() {
+    // SASL_SSL should not throw when keystore/truststore configs are missing.
+    // SASL handles authentication; TLS is just for transport encryption.
+    Properties config = new Properties();
+    config.put(
+        "kafka.sasl.jaas.config",
+        "org.apache.kafka.common.security.plain.PlainLoginModule required " + "username=\"foo\" password=\"bar\"\n");
+    config.put("kafka.sasl.mechanism", "PLAIN");
+    VeniceProperties veniceProperties = new VeniceProperties(config);
+    Properties output = new Properties();
+    boolean result =
+        ApacheKafkaUtils.validateAndCopyKafkaSSLConfig(PubSubSecurityProtocol.SASL_SSL, veniceProperties, output);
+    assertTrue(result, "SASL_SSL should be recognized as an SSL protocol");
+    // No SSL keystore/truststore properties should be in output since none were provided
+    KAFKA_SSL_MANDATORY_CONFIGS
+        .forEach(configName -> assertFalse(output.containsKey(configName), "Should not contain " + configName));
+  }
+
+  @Test
+  public void testPlaintextDoesNotRequireSslConfig() {
+    Properties config = new Properties();
+    VeniceProperties veniceProperties = new VeniceProperties(config);
+    Properties output = new Properties();
+    boolean result =
+        ApacheKafkaUtils.validateAndCopyKafkaSSLConfig(PubSubSecurityProtocol.PLAINTEXT, veniceProperties, output);
+    assertFalse(result, "PLAINTEXT should not be treated as SSL");
   }
 
   @Test
