@@ -1,0 +1,104 @@
+name: Whatnot Build and Push to ECR
+
+on:
+  workflow_dispatch:
+    inputs:
+      git_tag:
+        description: "Git tag to build from (e.g., whatnot-20260226)"
+        required: true
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REGISTRY: 407057261112.dkr.ecr.us-east-1.amazonaws.com
+  ECR_REPO: venicedb
+  DOCKER_TARGETS: "venice-controller venice-server venice-router venice-client"
+
+jobs:
+  build-and-push-ecr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: "17"
+          distribution: "temurin"
+          cache: "gradle"
+
+      - name: Fetch upstream tags
+        run: |
+          git remote add upstream https://github.com/linkedin/venice || true
+          git fetch upstream --tags
+
+      - name: Validate and check out tag
+        env:
+          TAG: ${{ inputs.git_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TAG" ]]; then
+            echo "::error title=Invalid tag::git_tag must not be empty"
+            exit 1
+          fi
+          if ! git rev-parse --verify --quiet "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "::error title=Tag Not Found::Tag '$TAG' does not exist. Available recent tags: $(git tag --sort=-creatordate | head -5 | tr '\n' ' ')"
+            exit 1
+          fi
+          COMMIT_SHA=$(git rev-parse "refs/tags/$TAG^{commit}")
+          git -c advice.detachedHead=false checkout --detach "$COMMIT_SHA"
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_OIDC_ROLE_ARN_PROD }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build Docker images
+        timeout-minutes: 40
+        env:
+          TAG_VERSION: ${{ inputs.git_tag }}
+        run: |
+          set -euo pipefail
+          echo "Building Docker images for tag: $TAG_VERSION"
+          bash docker/build-venice-docker-images.sh venicedb "$TAG_VERSION"
+
+      - name: Tag and push to ECR
+        env:
+          TAG_VERSION: ${{ inputs.git_tag }}
+        run: |
+          set -euo pipefail
+          IFS=' ' read -ra targets <<< "$DOCKER_TARGETS"
+          for target in "${targets[@]}"; do
+            src="venicedb/${target}:${TAG_VERSION}"
+            ecr_tag="${ECR_REGISTRY}/${ECR_REPO}:${target}-${TAG_VERSION}"
+            echo "Tagging $src -> $ecr_tag"
+            docker tag "$src" "$ecr_tag"
+            echo "Pushing $ecr_tag"
+            docker push "$ecr_tag"
+            echo "✓ Pushed: $ecr_tag"
+          done
+
+      - name: Summary
+        env:
+          TAG_VERSION: ${{ inputs.git_tag }}
+        run: |
+          {
+            echo "## Pushed Images to ECR"
+            IFS=' ' read -ra targets <<< "$DOCKER_TARGETS"
+            for target in "${targets[@]}"; do
+              echo "- \`${ECR_REGISTRY}/${ECR_REPO}:${target}-${TAG_VERSION}\`"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
