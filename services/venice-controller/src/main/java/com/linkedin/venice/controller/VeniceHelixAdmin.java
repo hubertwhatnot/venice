@@ -969,12 +969,14 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     Properties properties = multiClusterConfigs.getCommonConfig().getProps().getPropertiesCopy();
     if (PubSubUtil.isPubSubSslProtocol(controllerConfig.getPubSubSecurityProtocol())) {
       Optional<SSLConfig> sslConfig = controllerConfig.getSslConfig();
-      if (!sslConfig.isPresent()) {
-        throw new VeniceException("SSLConfig should be present when Kafka SSL is enabled");
+      if (sslConfig.isPresent()) {
+        properties.putAll(sslConfig.get().getKafkaSSLConfig());
       }
-      properties.putAll(sslConfig.get().getKafkaSSLConfig());
       properties.setProperty(PUBSUB_SECURITY_PROTOCOL, controllerConfig.getPubSubSecurityProtocol());
-      properties.setProperty(KAFKA_BOOTSTRAP_SERVERS, controllerConfig.getSslKafkaBootstrapServers());
+      String sslBootstrapServers = controllerConfig.getSslKafkaBootstrapServers();
+      properties.setProperty(
+          KAFKA_BOOTSTRAP_SERVERS,
+          sslBootstrapServers != null ? sslBootstrapServers : controllerConfig.getKafkaBootstrapServers());
     } else {
       properties.setProperty(KAFKA_BOOTSTRAP_SERVERS, controllerConfig.getKafkaBootstrapServers());
     }

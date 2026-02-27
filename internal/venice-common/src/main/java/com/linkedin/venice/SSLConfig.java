@@ -20,7 +20,7 @@ import org.apache.kafka.common.config.SslConfigs;
 
 
 public class SSLConfig {
-  public static final boolean DEFAULT_CONTROLLER_SSL_ENABLED = true;
+  public static final boolean DEFAULT_CONTROLLER_SSL_ENABLED = false;
 
   private String sslKeyStoreLocation;
   private String sslKeyStorePassword;
