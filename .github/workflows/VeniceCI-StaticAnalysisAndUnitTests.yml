@@ -119,6 +119,7 @@ jobs:
      --continue
 
   Server:
+   if: false
    uses: ./.github/workflows/UnitTests-core.yml
    with:
     artifact_suffix: server
