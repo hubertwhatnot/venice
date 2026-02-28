@@ -1337,7 +1337,9 @@ public class VeniceControllerClusterConfig {
 
   private boolean doesControllerNeedsSslConfig() {
     final boolean controllerSslEnabled = props.getBoolean(CONTROLLER_SSL_ENABLED, DEFAULT_CONTROLLER_SSL_ENABLED);
-    final boolean kafkaNeedsSsl = PubSubUtil.isPubSubSslProtocol(pubSubSecurityProtocol);
+    // Only pure SSL protocol requires keystore/truststore config (mTLS).
+    // SASL_SSL uses SASL for authentication and does not require a local keystore.
+    final boolean kafkaNeedsSsl = "SSL".equals(pubSubSecurityProtocol) || sslToKafka;
 
     return controllerSslEnabled || kafkaNeedsSsl;
   }

@@ -126,16 +126,20 @@ public class ApacheKafkaUtils {
       // TLS/SSL is not enabled
       return false;
     }
-    // Since SSL is enabled, the following configs are mandatory
+    // For SASL_SSL, keystore/truststore configs are optional (SASL handles authentication).
+    // For pure SSL (mTLS), they are mandatory.
+    boolean isSaslSsl = PubSubSecurityProtocol.SASL_SSL.name().equals(kafkaProtocol);
     KAFKA_SSL_MANDATORY_CONFIGS.forEach(config -> {
       String configWithPrefix = KAFKA_CONFIG_PREFIX + config;
       String value = veniceProperties.getStringWithAlternative(configWithPrefix, config, null);
-      if (value == null) {
+      if (value == null && !isSaslSsl) {
         throw new VeniceException(
             "Missing required config: " + config + ". This configuration is mandatory when Kafka SSL is enabled "
                 + "(security protocol: " + kafkaProtocol + ").");
       }
-      properties.setProperty(config, value);
+      if (value != null) {
+        properties.setProperty(config, value);
+      }
     });
     return true;
   }

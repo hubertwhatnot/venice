@@ -235,7 +235,7 @@ public class VeniceClusterConfig {
     }
     this.kafkaClusterUrlToAliasMap = Collections.unmodifiableMap(tmpKafkaClusterUrlToAliasMap);
 
-    if (PubSubUtil.isPubSubSslProtocol(pubSubSecurityProtocol)
+    if (pubSubSecurityProtocol == PubSubSecurityProtocol.SSL
         || kafkaBootstrapUrlToSecurityProtocol.containsValue(PubSubSecurityProtocol.SSL)) {
       this.sslConfig = Optional.of(new SSLConfig(clusterProps));
     } else {

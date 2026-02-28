@@ -1329,10 +1329,9 @@ public class KafkaStoreIngestionService extends AbstractVeniceService implements
         serverConfigForPubSubCluster.getPubSubSecurityProtocol(kafkaBootstrapUrls);
     if (PubSubUtil.isPubSubSslProtocol(securityProtocol)) {
       Optional<SSLConfig> sslConfig = serverConfigForPubSubCluster.getSslConfig();
-      if (!sslConfig.isPresent()) {
-        throw new VeniceException("SSLConfig should be present when Kafka SSL is enabled");
+      if (sslConfig.isPresent()) {
+        properties.putAll(sslConfig.get().getKafkaSSLConfig());
       }
-      properties.putAll(sslConfig.get().getKafkaSSLConfig());
     }
     properties.setProperty(PUBSUB_SECURITY_PROTOCOL, securityProtocol.name());
     return new VeniceProperties(properties);
