@@ -41,6 +41,7 @@ include 'clients:venice-client'
 include 'clients:venice-producer'
 include 'clients:venice-push-job'
 include 'clients:venice-thin-client'
+include 'clients:whatnot-venice-push-job'
 
 // Service modules
 include 'services:venice-controller'

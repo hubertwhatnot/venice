@@ -1,0 +1,381 @@
+package com.whatnot.venice.pushjob;
+
+import static org.apache.spark.sql.functions.*;
+
+import com.amazonaws.services.secretsmanager.AWSSecretsManager;
+import com.amazonaws.services.secretsmanager.AWSSecretsManagerClientBuilder;
+import com.amazonaws.services.secretsmanager.model.GetSecretValueRequest;
+import com.amazonaws.services.secretsmanager.model.GetSecretValueResult;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.linkedin.venice.controllerapi.ControllerClient;
+import com.linkedin.venice.controllerapi.MultiSchemaResponse;
+import com.linkedin.venice.controllerapi.SchemaResponse;
+import com.linkedin.venice.hadoop.VenicePushJob;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Properties;
+import java.util.UUID;
+import org.apache.avro.Schema;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.apache.spark.sql.Dataset;
+import org.apache.spark.sql.Row;
+import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.avro.SchemaConverters;
+import org.apache.spark.sql.types.StructType;
+
+
+/**
+ * Venice Push Job that reads data from Snowflake and pushes it to Venice.
+ *
+ * <p>Supports two value schema modes:
+ * <ul>
+ *   <li><b>Record</b> — value is a structured Avro record; each --valueFields column maps to a schema field</li>
+ *   <li><b>String</b> — value is a single string; the --valueFields columns are JSON-stringified into one value</li>
+ * </ul>
+ *
+ * <p>Flow:
+ * <ol>
+ *   <li>Fetch Kafka and Snowflake credentials from AWS Secrets Manager</li>
+ *   <li>Fetch key/value schemas from Venice controller</li>
+ *   <li>Read Snowflake table via Spark connector, write as Avro files on S3</li>
+ *   <li>Run standard {@link VenicePushJob} pointing at the S3 Avro directory</li>
+ * </ol>
+ *
+ * <p>Required args: --controllerUrl, --storeName, --sfTable, --keyField, --valueFields
+ * <br>Optional args: --clusterName (default: venice-cluster0), --schemaVersionId (default: obtain latest),
+ * --limit (default: no limit)
+ *
+ * <p>Example:
+ * <pre>
+ *   spark-submit --class com.whatnot.venice.pushjob.WhatnotVenicePushJob \
+ *     whatnot-venice-push-job-all.jar \
+ *     --controllerUrl http://controller-lb:5555 \
+ *     --clusterName venice-cluster0 \
+ *     --storeName my-store \
+ *     --sfTable my_snowflake_table \
+ *     --keyField key \
+ *     --valueFields col1,col2,col3
+ * </pre>
+ */
+public class WhatnotVenicePushJob {
+  private static final Logger LOGGER = LogManager.getLogger(WhatnotVenicePushJob.class);
+
+  private static final String AWS_REGION = "us-east-1";
+  private static final String KAFKA_SECRET_NAME = "venice-kafka-credentials";
+  // TODO (makagonov) create separate SF credentials for Venice EMR jobs
+  private static final String SNOWFLAKE_SECRET_NAME = "snowflake/makagonov/private-key";
+
+  private static final String DEFAULT_CLUSTER_NAME = "venice-cluster0";
+
+  // Snowflake connection defaults
+  private static final String SF_URL = "whatnot-prod.snowflakecomputing.com";
+  private static final String SF_USER = "sergey.makagonov@whatnot.com";
+  private static final String SF_WAREHOUSE = "ANALYTICS";
+  private static final String SF_DATABASE = "DBT";
+  private static final String SF_SCHEMA = "PRODUCTS";
+  private static final String SF_ROLE = "SNOWFLAKE_DEVELOPER";
+
+  // TODO (makagonov) create a new bucket in Data account with sub-dirs per env
+  private static final String S3_BASE_PATH = "s3://mlflow-poc-test/makagonov/";
+
+  public static void main(String[] args) {
+    JobArgs jobArgs = parseArgs(args);
+
+    LOGGER.info("Fetching Kafka credentials from Secrets Manager...");
+    String kafkaSecret = getSecret(KAFKA_SECRET_NAME);
+    KafkaCredentials kafkaCreds = parseKafkaCredentials(kafkaSecret);
+    LOGGER.info("Kafka credentials retrieved successfully");
+
+    LOGGER.info("Fetching Snowflake private key from Secrets Manager...");
+    String snowflakePrivateKey = getSecret(SNOWFLAKE_SECRET_NAME);
+    String pemKey = formatPrivateKey(snowflakePrivateKey);
+
+    // Fetch schemas from Venice controller
+    LOGGER.info("Fetching schemas from Venice controller...");
+    SchemaInfo schemaInfo = fetchSchemas(jobArgs);
+    LOGGER.info("Key schema:   {}", schemaInfo.keySchemaStr);
+    LOGGER.info("Value schema: {}", schemaInfo.valueSchemaStr);
+
+    Schema valueSchema = new Schema.Parser().parse(schemaInfo.valueSchemaStr);
+    boolean valueIsString = valueSchema.getType() == Schema.Type.STRING;
+    LOGGER.info("Value schema type: {} (valueIsString={})", valueSchema.getType(), valueIsString);
+
+    List<String> valueFields = Arrays.asList(jobArgs.valueFields.split(","));
+    LOGGER.info("Value fields (from args): {}", valueFields);
+
+    Schema combinedSchema = buildCombinedSchema(schemaInfo.keySchemaStr, schemaInfo.valueSchemaStr);
+    LOGGER.info("Combined Avro schema:\n{}", combinedSchema.toString(true));
+
+    // Read from Snowflake via Spark connector
+    SparkSession spark = SparkSession.builder().appName("Whatnot Venice Push Job").getOrCreate();
+
+    String selectQuery = buildSelectQuery(jobArgs.sfTable, jobArgs.keyField, valueFields, jobArgs.limit, valueIsString);
+    LOGGER.info("Snowflake query:\n{}", selectQuery);
+
+    Map<String, String> sfOptions = new HashMap<>();
+    sfOptions.put("sfURL", SF_URL);
+    sfOptions.put("sfUser", SF_USER);
+    sfOptions.put("pem_private_key", pemKey);
+    sfOptions.put("sfWarehouse", SF_WAREHOUSE);
+    sfOptions.put("sfDatabase", SF_DATABASE);
+    sfOptions.put("sfSchema", SF_SCHEMA);
+    sfOptions.put("sfRole", SF_ROLE);
+
+    Dataset<Row> rawDf =
+        spark.read().format("net.snowflake.spark.snowflake").options(sfOptions).option("query", selectQuery).load();
+    LOGGER.info("Snowflake data loaded. Columns: {}", Arrays.toString(rawDf.columns()));
+
+    Dataset<Row> df;
+    if (valueIsString) {
+      // Query returns separate key/value string columns — no JSON parsing needed
+      df = rawDf;
+    } else {
+      // Query returns a single DATA JSON column — parse with Avro-derived schema
+      StructType sparkSchema = (StructType) SchemaConverters.toSqlType(combinedSchema).dataType();
+      LOGGER.info("Spark schema:\n{}", sparkSchema.treeString());
+      df = rawDf.select(from_json(col("DATA"), sparkSchema).alias("parsed")).select("parsed.*");
+    }
+
+    // Write Avro files to S3
+    String runId = UUID.randomUUID().toString();
+    String avroOutputPath = S3_BASE_PATH + jobArgs.sfTable + "/" + runId + "/";
+
+    LOGGER.info("Writing Avro to {}", avroOutputPath);
+    df.write().format("avro").option("avroSchema", combinedSchema.toString()).save(avroOutputPath);
+    LOGGER.info("Avro files written to: {}", avroOutputPath);
+
+    // Push Avro files to Venice via Kafka
+    LOGGER.info("Running VenicePushJob for store: {}", jobArgs.storeName);
+    Properties vpjProps = buildVpjProperties(jobArgs, kafkaCreds, avroOutputPath);
+    try (VenicePushJob vpj = new VenicePushJob("Whatnot Venice Push Job: " + jobArgs.storeName, vpjProps)) {
+      vpj.run();
+    }
+    LOGGER.info("Push job completed successfully");
+  }
+
+  /**
+   * Builds a SELECT query. When valueIsString is true, returns separate KEY and VALUE string
+   * columns (no JSON parsing needed). Otherwise returns a single DATA column containing JSON
+   * that must be parsed with from_json.
+   */
+  static String buildSelectQuery(
+      String sfTable,
+      String keyField,
+      List<String> valueFields,
+      int limit,
+      boolean valueIsString) {
+    StringBuilder sb = new StringBuilder();
+    String valueExpr = buildValueObjectConstruct(valueFields);
+
+    if (valueIsString) {
+      sb.append("SELECT ").append(keyField).append("::varchar as KEY,\n");
+      sb.append("    TO_VARCHAR(").append(valueExpr).append(") as VALUE\n");
+    } else {
+      sb.append("SELECT object_construct(\n");
+      sb.append("    'key', ").append(keyField).append("::varchar,\n");
+      sb.append("    'value', ").append(valueExpr).append("\n");
+      sb.append(") as DATA\n");
+    }
+
+    sb.append("FROM ").append(SF_DATABASE).append(".").append(SF_SCHEMA).append(".").append(sfTable);
+    if (limit > 0) {
+      sb.append("\nLIMIT ").append(limit);
+    }
+    return sb.toString();
+  }
+
+  private static String buildValueObjectConstruct(List<String> valueFields) {
+    StringBuilder sb = new StringBuilder();
+    sb.append("object_construct(\n");
+    for (int i = 0; i < valueFields.size(); i++) {
+      String field = valueFields.get(i);
+      sb.append("        '").append(field).append("', ").append(field);
+      if (i < valueFields.size() - 1) {
+        sb.append(",");
+      }
+      sb.append("\n");
+    }
+    sb.append("    )");
+    return sb.toString();
+  }
+
+  /**
+   * Fetches key and value schemas from the Venice controller.
+   * If schemaVersionId is -1, automatically resolves to the latest value schema.
+   */
+  private static SchemaInfo fetchSchemas(JobArgs jobArgs) {
+    try (ControllerClient client = new ControllerClient(jobArgs.clusterName, jobArgs.controllerUrl)) {
+      SchemaResponse keyResp = client.getKeySchema(jobArgs.storeName);
+      if (keyResp.isError()) {
+        throw new RuntimeException("Failed to get key schema: " + keyResp.getError());
+      }
+      int schemaVersionId = jobArgs.schemaVersionId;
+      if (schemaVersionId == -1) {
+        MultiSchemaResponse allSchemas = client.getAllValueSchema(jobArgs.storeName);
+        if (allSchemas.isError()) {
+          throw new RuntimeException("Failed to get all value schemas: " + allSchemas.getError());
+        }
+        MultiSchemaResponse.Schema[] schemas = allSchemas.getSchemas();
+        if (schemas == null || schemas.length == 0) {
+          throw new RuntimeException("No value schemas found for store: " + jobArgs.storeName);
+        }
+        schemaVersionId = Arrays.stream(schemas).mapToInt(MultiSchemaResponse.Schema::getId).max().getAsInt();
+      }
+      SchemaResponse valueResp = client.getValueSchema(jobArgs.storeName, schemaVersionId);
+      if (valueResp.isError()) {
+        throw new RuntimeException("Failed to get value schema (id=" + schemaVersionId + "): " + valueResp.getError());
+      }
+      return new SchemaInfo(keyResp.getSchemaStr(), valueResp.getSchemaStr());
+    }
+  }
+
+  /**
+   * Builds a combined Avro schema with key + value fields, suitable for VPJ input.
+   * VPJ reads input Avro files and matches fields against the store's key/value schemas.
+   */
+  static Schema buildCombinedSchema(String keySchemaStr, String valueSchemaStr) {
+    Schema keySchema = new Schema.Parser().parse(keySchemaStr);
+    Schema valueSchema = new Schema.Parser().parse(valueSchemaStr);
+
+    List<Schema.Field> fields = new ArrayList<>();
+    fields.add(new Schema.Field("key", keySchema, null, null));
+    fields.add(new Schema.Field("value", valueSchema, null, null));
+
+    Schema combined = Schema.createRecord("VeniceInput", null, "com.whatnot.venice", false);
+    combined.setFields(fields);
+    return combined;
+  }
+
+  private static Properties buildVpjProperties(JobArgs jobArgs, KafkaCredentials kafkaCreds, String avroPath) {
+    Properties props = new Properties();
+
+    // Venice controller
+    props.put("venice.discover.urls", jobArgs.controllerUrl);
+    props.put("venice.store.name", jobArgs.storeName);
+    props.put("venice.cluster.name", jobArgs.clusterName);
+
+    // Input from Avro files on S3
+    props.put("input.path", avroPath);
+    props.put("spark.native.input.format.enabled", "true");
+
+    // Use Spark-based data writer instead of MapReduce (required for EMR Serverless — no YARN)
+    props.put("data.writer.compute.job.class", "com.linkedin.venice.spark.datawriter.jobs.DataWriterSparkJob");
+
+    // Kafka SASL credentials (injected at runtime, never on disk)
+    props.put("kafka.security.protocol", "SASL_SSL");
+    props.put("kafka.sasl.mechanism", "PLAIN");
+    props.put(
+        "kafka.sasl.jaas.config",
+        "org.apache.kafka.common.security.plain.PlainLoginModule required " + "username=\"" + kafkaCreds.username
+            + "\" " + "password=\"" + kafkaCreds.password + "\";");
+
+    // VPJ operational settings
+    props.put("controller.request.retry.attempts", "5");
+    props.put("venice.writer.close.timeout.ms", "500");
+    props.put("push.job.status.upload.enable", "false");
+    props.put("poll.job.status.interval.ms", "1000");
+
+    return props;
+  }
+
+  static JobArgs parseArgs(String[] args) {
+    Map<String, String> argMap = new HashMap<>();
+    for (int i = 0; i < args.length - 1; i += 2) {
+      argMap.put(args[i], args[i + 1]);
+    }
+    return new JobArgs(
+        argMap.get("--controllerUrl"),
+        argMap.getOrDefault("--clusterName", DEFAULT_CLUSTER_NAME),
+        argMap.get("--storeName"),
+        Integer.parseInt(argMap.getOrDefault("--schemaVersionId", "-1")),
+        argMap.get("--sfTable"),
+        argMap.get("--keyField"),
+        argMap.get("--valueFields"),
+        Integer.parseInt(argMap.getOrDefault("--limit", "-1")));
+  }
+
+  private static String getSecret(String secretName) {
+    AWSSecretsManager client = AWSSecretsManagerClientBuilder.standard().withRegion(AWS_REGION).build();
+    GetSecretValueResult result = client.getSecretValue(new GetSecretValueRequest().withSecretId(secretName));
+    return result.getSecretString();
+  }
+
+  private static KafkaCredentials parseKafkaCredentials(String secretJson) {
+    try {
+      JsonNode node = new ObjectMapper().readTree(secretJson);
+      return new KafkaCredentials(node.get("username").asText(), node.get("password").asText());
+    } catch (Exception e) {
+      throw new RuntimeException("Failed to parse Kafka credentials JSON", e);
+    }
+  }
+
+  private static String formatPrivateKey(String pemKey) {
+    return pemKey.replace("-----BEGIN PRIVATE KEY-----", "")
+        .replace("-----END PRIVATE KEY-----", "")
+        .replace("\n", "")
+        .replace("\r", "")
+        .trim();
+  }
+
+  static class SchemaInfo {
+    final String keySchemaStr;
+    final String valueSchemaStr;
+
+    SchemaInfo(String keySchemaStr, String valueSchemaStr) {
+      this.keySchemaStr = keySchemaStr;
+      this.valueSchemaStr = valueSchemaStr;
+    }
+  }
+
+  static class JobArgs {
+    private static final String USAGE = "Usage: --controllerUrl <url> --storeName <store> --sfTable <table> "
+        + "--keyField <field> --valueFields <f1,f2,...> "
+        + "[--clusterName <cluster>] [--schemaVersionId <id>] [--limit <n>]";
+
+    final String controllerUrl;
+    final String clusterName;
+    final String storeName;
+    final int schemaVersionId;
+    final String sfTable;
+    final String keyField;
+    final String valueFields;
+    final int limit; // -1 = no limit
+
+    JobArgs(
+        String controllerUrl,
+        String clusterName,
+        String storeName,
+        int schemaVersionId,
+        String sfTable,
+        String keyField,
+        String valueFields,
+        int limit) {
+      if (controllerUrl == null || storeName == null || sfTable == null || keyField == null || valueFields == null) {
+        throw new IllegalArgumentException("Missing required arguments. " + USAGE);
+      }
+      this.controllerUrl = controllerUrl;
+      this.clusterName = clusterName;
+      this.storeName = storeName;
+      this.schemaVersionId = schemaVersionId;
+      this.sfTable = sfTable;
+      this.keyField = keyField;
+      this.valueFields = valueFields;
+      this.limit = limit;
+    }
+  }
+
+  static class KafkaCredentials {
+    final String username;
+    final String password;
+
+    KafkaCredentials(String username, String password) {
+      this.username = username;
+      this.password = password;
+    }
+  }
+}
