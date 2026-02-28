@@ -8,6 +8,7 @@ import com.amazonaws.services.secretsmanager.model.GetSecretValueRequest;
 import com.amazonaws.services.secretsmanager.model.GetSecretValueResult;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.linkedin.avroutil1.compatibility.AvroCompatibilityHelper;
 import com.linkedin.venice.controllerapi.ControllerClient;
 import com.linkedin.venice.controllerapi.MultiSchemaResponse;
 import com.linkedin.venice.controllerapi.SchemaResponse;
@@ -243,8 +244,8 @@ public class WhatnotVenicePushJob {
     Schema valueSchema = new Schema.Parser().parse(valueSchemaStr);
 
     List<Schema.Field> fields = new ArrayList<>();
-    fields.add(new Schema.Field("key", keySchema, null, null));
-    fields.add(new Schema.Field("value", valueSchema, null, null));
+    fields.add(AvroCompatibilityHelper.createSchemaField("key", keySchema, "", null));
+    fields.add(AvroCompatibilityHelper.createSchemaField("value", valueSchema, "", null));
 
     Schema combined = Schema.createRecord("VeniceInput", null, "com.whatnot.venice", false);
     combined.setFields(fields);
