@@ -1,0 +1,45 @@
+plugins {
+  id 'com.github.johnrengelman.shadow'
+}
+
+dependencies {
+  implementation project(':clients:venice-push-job')
+  implementation project(':internal:venice-common')
+
+  // Snowflake Spark Connector (versions proven on EMR)
+  implementation 'net.snowflake:spark-snowflake_2.12:3.1.6'
+  implementation 'net.snowflake:snowflake-jdbc:3.17.0'
+
+  // AWS Secrets Manager SDK
+  implementation 'com.amazonaws:aws-java-sdk-secretsmanager:1.12.529'
+
+  // Logging (provided by EMR at runtime)
+  compileOnly 'org.apache.logging.log4j:log4j-api:2.17.2'
+
+  // Spark and Hadoop (provided by EMR at runtime)
+  compileOnly (libraries.apacheSparkCore) {
+    exclude group: 'org.apache.avro'
+    exclude group: 'org.apache.logging.log4j'
+  }
+  compileOnly (libraries.apacheSparkSql) {
+    exclude group: 'org.apache.avro'
+    exclude group: 'org.apache.logging.log4j'
+  }
+  compileOnly (libraries.apacheSparkAvro) {
+    exclude group: 'org.apache.avro'
+    exclude group: 'org.apache.logging.log4j'
+  }
+}
+
+jar {
+  manifest {
+    attributes 'Main-Class': 'com.whatnot.venice.pushjob.WhatnotVenicePushJob'
+  }
+}
+
+// Merge service files so Snowflake DataSource is registered in the fat jar
+shadowJar {
+  exclude 'META-INF/*.SF'
+  exclude 'META-INF/*.DSA'
+  exclude 'META-INF/*.RSA'
+}
