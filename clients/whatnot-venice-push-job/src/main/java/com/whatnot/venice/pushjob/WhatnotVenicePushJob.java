@@ -278,6 +278,7 @@ public class WhatnotVenicePushJob {
     // VPJ operational settings
     props.put("controller.request.retry.attempts", "5");
     props.put("venice.writer.close.timeout.ms", "500");
+    props.put("pubsub.producer.use.high.throughput.defaults", "true");
     props.put("push.job.status.upload.enable", "false");
     props.put("poll.job.status.interval.ms", "1000");
 
