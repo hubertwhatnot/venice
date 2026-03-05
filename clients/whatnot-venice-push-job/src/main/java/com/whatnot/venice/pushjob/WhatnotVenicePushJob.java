@@ -1,6 +1,11 @@
 package com.whatnot.venice.pushjob;
 
-import static org.apache.spark.sql.functions.*;
+import static org.apache.spark.sql.functions.col;
+import static org.apache.spark.sql.functions.concat;
+import static org.apache.spark.sql.functions.from_json;
+import static org.apache.spark.sql.functions.lit;
+import static org.apache.spark.sql.functions.struct;
+import static org.apache.spark.sql.functions.to_json;
 
 import com.amazonaws.services.secretsmanager.AWSSecretsManager;
 import com.amazonaws.services.secretsmanager.AWSSecretsManagerClientBuilder;
@@ -23,9 +28,7 @@ import java.util.UUID;
 import org.apache.avro.Schema;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.apache.spark.sql.Dataset;
-import org.apache.spark.sql.Row;
-import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.*;
 import org.apache.spark.sql.avro.SchemaConverters;
 import org.apache.spark.sql.types.StructType;
 
@@ -115,7 +118,7 @@ public class WhatnotVenicePushJob {
     // Read from Snowflake via Spark connector
     SparkSession spark = SparkSession.builder().appName("Whatnot Venice Push Job").getOrCreate();
 
-    String selectQuery = buildSelectQuery(jobArgs.sfTable, jobArgs.keyField, valueFields, jobArgs.limit, valueIsString);
+    String selectQuery = buildSelectQuery(jobArgs.sfTable, jobArgs.keyField, valueFields, jobArgs.limit);
     LOGGER.info("Snowflake query:\n{}", selectQuery);
 
     Map<String, String> sfOptions = new HashMap<>();
@@ -127,19 +130,27 @@ public class WhatnotVenicePushJob {
     sfOptions.put("sfSchema", SF_SCHEMA);
     sfOptions.put("sfRole", SF_ROLE);
 
-    Dataset<Row> rawDf =
-        spark.read().format("net.snowflake.spark.snowflake").options(sfOptions).option("query", selectQuery).load();
+    Dataset<Row> rawDf = spark.read()
+        .format("net.snowflake.spark.snowflake")
+        .options(sfOptions)
+        .option("query", selectQuery)
+        .load()
+        .cache();
     LOGGER.info("Snowflake data loaded. Columns: {}", Arrays.toString(rawDf.columns()));
+
+    // Assemble value columns into JSON using Spark's built-in to_json (skips nulls by default,
+    // same behavior as object_construct in Snowflake)
+    Column valueStruct = struct(valueFields.stream().map(functions::col).toArray(Column[]::new));
+    Column jsonValue = to_json(valueStruct);
 
     Dataset<Row> df;
     if (valueIsString) {
-      // Query returns separate key/value string columns — no JSON parsing needed
-      df = rawDf;
+      df = rawDf.select(col("KEY"), jsonValue.alias("VALUE"));
     } else {
-      // Query returns a single DATA JSON column — parse with Avro-derived schema
+      Column wrappedJson = concat(lit("{\"key\":\""), col("KEY"), lit("\",\"value\":"), jsonValue, lit("}"));
       StructType sparkSchema = (StructType) SchemaConverters.toSqlType(combinedSchema).dataType();
       LOGGER.info("Spark schema:\n{}", sparkSchema.treeString());
-      df = rawDf.select(from_json(col("DATA"), sparkSchema).alias("parsed")).select("parsed.*");
+      df = rawDf.select(from_json(wrappedJson, sparkSchema).alias("parsed")).select("parsed.*");
     }
 
     // Write Avro files to S3
@@ -160,48 +171,20 @@ public class WhatnotVenicePushJob {
   }
 
   /**
-   * Builds a SELECT query. When valueIsString is true, returns separate KEY and VALUE string
-   * columns (no JSON parsing needed). Otherwise returns a single DATA column containing JSON
-   * that must be parsed with from_json.
+   * Builds a plain SELECT query that fetches raw columns from Snowflake.
+   * No JSON assembly in Snowflake -- just columnar data transfer.
+   * JSON assembly happens in Spark via to_json(struct(...)).
    */
-  static String buildSelectQuery(
-      String sfTable,
-      String keyField,
-      List<String> valueFields,
-      int limit,
-      boolean valueIsString) {
+  static String buildSelectQuery(String sfTable, String keyField, List<String> valueFields, int limit) {
     StringBuilder sb = new StringBuilder();
-    String valueExpr = buildValueObjectConstruct(valueFields);
-
-    if (valueIsString) {
-      sb.append("SELECT ").append(keyField).append("::varchar as KEY,\n");
-      sb.append("    TO_VARCHAR(").append(valueExpr).append(") as VALUE\n");
-    } else {
-      sb.append("SELECT object_construct(\n");
-      sb.append("    'key', ").append(keyField).append("::varchar,\n");
-      sb.append("    'value', ").append(valueExpr).append("\n");
-      sb.append(") as DATA\n");
+    sb.append("SELECT ").append(keyField).append("::varchar AS KEY");
+    for (String field: valueFields) {
+      sb.append(", ").append(field);
     }
-
-    sb.append("FROM ").append(SF_DATABASE).append(".").append(SF_SCHEMA).append(".").append(sfTable);
+    sb.append("\nFROM ").append(SF_DATABASE).append(".").append(SF_SCHEMA).append(".").append(sfTable);
     if (limit > 0) {
       sb.append("\nLIMIT ").append(limit);
     }
-    return sb.toString();
-  }
-
-  private static String buildValueObjectConstruct(List<String> valueFields) {
-    StringBuilder sb = new StringBuilder();
-    sb.append("object_construct(\n");
-    for (int i = 0; i < valueFields.size(); i++) {
-      String field = valueFields.get(i);
-      sb.append("        '").append(field).append("', ").append(field);
-      if (i < valueFields.size() - 1) {
-        sb.append(",");
-      }
-      sb.append("\n");
-    }
-    sb.append("    )");
     return sb.toString();
   }
 
