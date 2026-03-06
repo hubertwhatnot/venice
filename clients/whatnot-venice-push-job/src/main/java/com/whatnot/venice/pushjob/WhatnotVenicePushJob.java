@@ -2,10 +2,13 @@ package com.whatnot.venice.pushjob;
 
 import static org.apache.spark.sql.functions.col;
 import static org.apache.spark.sql.functions.concat;
+import static org.apache.spark.sql.functions.concat_ws;
 import static org.apache.spark.sql.functions.from_json;
 import static org.apache.spark.sql.functions.lit;
+import static org.apache.spark.sql.functions.regexp_replace;
 import static org.apache.spark.sql.functions.struct;
 import static org.apache.spark.sql.functions.to_json;
+import static org.apache.spark.sql.functions.when;
 
 import com.amazonaws.services.secretsmanager.AWSSecretsManager;
 import com.amazonaws.services.secretsmanager.AWSSecretsManagerClientBuilder;
@@ -21,15 +24,22 @@ import com.linkedin.venice.hadoop.VenicePushJob;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import org.apache.avro.Schema;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.apache.spark.sql.*;
+import org.apache.spark.sql.Column;
+import org.apache.spark.sql.Dataset;
+import org.apache.spark.sql.Row;
+import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.avro.SchemaConverters;
+import org.apache.spark.sql.functions;
 import org.apache.spark.sql.types.StructType;
 
 
@@ -135,13 +145,62 @@ public class WhatnotVenicePushJob {
     LOGGER.info("Snowflake data loaded. Columns: {}", Arrays.toString(rawDf.columns()));
     LOGGER.info("Snowflake DataFrame schema:\n{}", rawDf.schema().treeString());
 
-    // Assemble value columns into JSON using Spark's built-in to_json (skips nulls by default,
-    // same behavior as object_construct in Snowflake)
-    Column valueStruct = struct(valueFields.stream().map(functions::col).toArray(Column[]::new));
-    // Use timestamp format matching Snowflake's object_construct output (no T separator, no Z suffix)
+    // Assemble value columns into JSON (skips nulls, same behavior as object_construct in SF).
+    // Snowflake VARIANT/ARRAY/OBJECT columns all map to StringType in Spark but contain raw JSON.
+    // We query INFORMATION_SCHEMA.COLUMNS to identify them, then splice their values in as-is
+    // instead of passing them through to_json (which would quote-escape the JSON string, producing \n for newlines).
+    String colList = valueFields.stream().map(f -> "'" + f.toUpperCase() + "'").collect(Collectors.joining(","));
+    String typeQuery = "SELECT COLUMN_NAME, DATA_TYPE FROM " + SF_DATABASE + ".INFORMATION_SCHEMA.COLUMNS"
+        + " WHERE TABLE_SCHEMA = '" + SF_SCHEMA + "' AND TABLE_NAME = '" + jobArgs.sfTable.toUpperCase() + "'"
+        + " AND COLUMN_NAME IN (" + colList + ")" + " AND DATA_TYPE IN ('VARIANT', 'ARRAY', 'OBJECT')";
+    LOGGER.info("Querying SF column types:\n{}", typeQuery);
+
+    Set<String> variantCols = new HashSet<>();
+    Row[] typeRows = (Row[]) spark.read()
+        .format("net.snowflake.spark.snowflake")
+        .options(sfOptions)
+        .option("query", typeQuery)
+        .load()
+        .collect();
+    for (Row row: typeRows) {
+      variantCols.add(row.getString(0).toLowerCase());
+    }
+    LOGGER.info("Variant columns detected: {}", variantCols);
+
+    // Split value fields into simple (to_json handles them) and variant (raw JSON, spliced in as-is)
+    List<String> simpleCols = new ArrayList<>();
+    List<String> variantFields = new ArrayList<>();
+    for (String field: valueFields) {
+      if (variantCols.contains(field)) {
+        variantFields.add(field);
+      } else {
+        simpleCols.add(field);
+      }
+    }
+
+    // Build JSON for simple columns via to_json, then splice in variant columns as raw JSON.
+    // concat_ws naturally skips null parts, giving us null-omission for free.
     Map<String, String> jsonOptions = new HashMap<>();
     jsonOptions.put("timestampFormat", "yyyy-MM-dd HH:mm:ss.SSS");
-    Column jsonValue = to_json(valueStruct, jsonOptions);
+
+    List<Column> jsonParts = new ArrayList<>();
+
+    // Simple columns: to_json(struct(...)) → {"a":1,"b":"x"}, strip outer {} to get inner part
+    if (!simpleCols.isEmpty()) {
+      Column[] simpleArr = simpleCols.stream().map(functions::col).toArray(Column[]::new);
+      Column simpleJson = to_json(struct(simpleArr), jsonOptions);
+      Column simpleInner = regexp_replace(simpleJson, "^\\{|\\}$", "");
+      // Make empty string null so concat_ws skips it when all simple cols are null
+      jsonParts.add(when(simpleInner.equalTo(lit("")), lit(null)).otherwise(simpleInner));
+    }
+
+    // Variant columns: embed raw JSON value, skip if null
+    for (String field: variantFields) {
+      Column raw = when(col(field).isNotNull(), concat(lit("\"" + field + "\":"), col(field)));
+      jsonParts.add(raw);
+    }
+
+    Column jsonValue = concat(lit("{"), concat_ws(",", jsonParts.toArray(new Column[0])), lit("}"));
 
     Dataset<Row> df;
     if (valueIsString) {
