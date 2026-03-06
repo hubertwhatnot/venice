@@ -139,6 +139,7 @@ public class WhatnotVenicePushJob {
     sfOptions.put("sfDatabase", SF_DATABASE);
     sfOptions.put("sfSchema", SF_SCHEMA);
     sfOptions.put("sfRole", SF_ROLE);
+    sfOptions.put("JSON_INDENT", "0");
 
     Dataset<Row> rawDf =
         spark.read().format("net.snowflake.spark.snowflake").options(sfOptions).option("query", selectQuery).load();
