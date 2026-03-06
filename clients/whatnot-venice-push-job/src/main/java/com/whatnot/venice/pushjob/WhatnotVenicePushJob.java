@@ -130,18 +130,18 @@ public class WhatnotVenicePushJob {
     sfOptions.put("sfSchema", SF_SCHEMA);
     sfOptions.put("sfRole", SF_ROLE);
 
-    Dataset<Row> rawDf = spark.read()
-        .format("net.snowflake.spark.snowflake")
-        .options(sfOptions)
-        .option("query", selectQuery)
-        .load()
-        .cache();
+    Dataset<Row> rawDf =
+        spark.read().format("net.snowflake.spark.snowflake").options(sfOptions).option("query", selectQuery).load();
     LOGGER.info("Snowflake data loaded. Columns: {}", Arrays.toString(rawDf.columns()));
+    LOGGER.info("Snowflake DataFrame schema:\n{}", rawDf.schema().treeString());
 
     // Assemble value columns into JSON using Spark's built-in to_json (skips nulls by default,
     // same behavior as object_construct in Snowflake)
     Column valueStruct = struct(valueFields.stream().map(functions::col).toArray(Column[]::new));
-    Column jsonValue = to_json(valueStruct);
+    // Use timestamp format matching Snowflake's object_construct output (no T separator, no Z suffix)
+    Map<String, String> jsonOptions = new HashMap<>();
+    jsonOptions.put("timestampFormat", "yyyy-MM-dd HH:mm:ss.SSS");
+    Column jsonValue = to_json(valueStruct, jsonOptions);
 
     Dataset<Row> df;
     if (valueIsString) {
