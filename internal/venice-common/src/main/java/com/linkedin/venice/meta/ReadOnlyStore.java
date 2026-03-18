@@ -869,6 +869,13 @@ public class ReadOnlyStore implements Store {
   }
 
   public ZKStore getDelegateCopy() {
+    if (this.getClass() != ReadOnlyStore.class) {
+      throw new VeniceException(
+          "getDelegateCopy() was called on a subclass of ReadOnlyStore: " + this.getClass().getName() + ". "
+              + "Subclasses may override methods like getName(), getVersions(), or getPartitionCount() in ways that "
+              + "getDelegateCopy() cannot preserve, since it copies only the underlying delegate. "
+              + "Override getDelegateCopy() in your subclass, or add an explicit branch in the caller to handle this type.");
+    }
     if (!(this.delegate instanceof ZKStore)) {
       throw new VeniceException(
           "ReadOnlyStore delegate is not a ZKStore, cannot produce a copy for serialization. Actual type: "
