@@ -41,12 +41,10 @@ import com.linkedin.venice.meta.ETLStoreConfigImpl;
 import com.linkedin.venice.meta.HybridStoreConfig;
 import com.linkedin.venice.meta.HybridStoreConfigImpl;
 import com.linkedin.venice.meta.Instance;
-import com.linkedin.venice.meta.MaterializedViewParameters;
 import com.linkedin.venice.meta.PartitionerConfig;
 import com.linkedin.venice.meta.PartitionerConfigImpl;
 import com.linkedin.venice.meta.ReadOnlySchemaRepository;
 import com.linkedin.venice.meta.ReadOnlyStore;
-import com.linkedin.venice.meta.ReadOnlyViewStore;
 import com.linkedin.venice.meta.SerializableSystemStore;
 import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.meta.StoreConfig;
@@ -55,8 +53,6 @@ import com.linkedin.venice.meta.SystemStoreAttributes;
 import com.linkedin.venice.meta.SystemStoreAttributesImpl;
 import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.meta.VersionImpl;
-import com.linkedin.venice.meta.ViewConfig;
-import com.linkedin.venice.meta.ViewConfigImpl;
 import com.linkedin.venice.partitioner.DefaultVenicePartitioner;
 import com.linkedin.venice.pushmonitor.ExecutionStatus;
 import com.linkedin.venice.pushmonitor.HybridStoreQuotaStatus;
@@ -72,8 +68,6 @@ import com.linkedin.venice.utils.ObjectMapperFactory;
 import com.linkedin.venice.utils.TestUtils;
 import com.linkedin.venice.utils.Time;
 import com.linkedin.venice.utils.Utils;
-import com.linkedin.venice.views.MaterializedView;
-import com.linkedin.venice.views.VeniceView;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.http.EmptyHttpHeaders;
 import io.netty.handler.codec.http.FullHttpRequest;
@@ -97,6 +91,12 @@ import org.testng.Assert;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+
+class TestReadOnlyStoreSubclass extends ReadOnlyStore {
+  TestReadOnlyStoreSubclass(Store delegate) {
+    super(delegate);
+  }
+}
 
 public class TestMetaDataHandler {
   private static final String ZK_ADDRESS = "localhost:1234";
@@ -1919,28 +1919,18 @@ public class TestMetaDataHandler {
   }
 
   @Test
-  public void testStoreStateLookupWithReadOnlyViewStoreThrows() throws IOException {
-    String storeName = Utils.getUniqueString("test-store");
-    String viewName = "testView";
-    String viewStoreName = VeniceView.getViewStoreName(storeName, viewName);
+  public void testStoreStateLookupThrowsForReadOnlyStoreSubclass() throws IOException {
+    String storeName = "test-store";
+    Store zkStore = TestUtils.createTestStore(storeName, "test-owner", System.currentTimeMillis());
+    TestReadOnlyStoreSubclass readOnlyStoreSubclass = new TestReadOnlyStoreSubclass(zkStore);
 
-    Store baseStore = Mockito.mock(Store.class);
-    Version version = new VersionImpl(storeName, 1, "pushId");
-    MaterializedViewParameters.Builder builder = new MaterializedViewParameters.Builder(viewName);
-    builder.setPartitionCount(6).setPartitioner(DefaultVenicePartitioner.class.getCanonicalName());
-    ViewConfig viewConfig = new ViewConfigImpl(MaterializedView.class.getCanonicalName(), builder.build());
-    version.setViewConfigs(Collections.singletonMap(viewName, viewConfig));
-    Mockito.doReturn(Collections.singletonList(version)).when(baseStore).getVersions();
-    Mockito.doReturn(storeName).when(baseStore).getName();
-
-    Store viewStore = new ReadOnlyViewStore(baseStore, viewStoreName);
     HelixReadOnlyStoreRepository storeRepository = Mockito.mock(HelixReadOnlyStoreRepository.class);
-    Mockito.doReturn(viewStore).when(storeRepository).getStore(viewStoreName);
+    Mockito.doReturn(readOnlyStoreSubclass).when(storeRepository).getStore(storeName);
 
     Assert.assertThrows(
         VeniceException.class,
         () -> passRequestToMetadataHandler(
-            "http://myRouterHost:4567/" + TYPE_STORE_STATE + "/" + viewStoreName,
+            "http://myRouterHost:4567/" + TYPE_STORE_STATE + "/" + storeName,
             null,
             null,
             Mockito.mock(HelixReadOnlyStoreConfigRepository.class),
