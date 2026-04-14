@@ -3,6 +3,8 @@ package com.linkedin.venice.utils;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 
+import com.linkedin.alpini.netty4.ssl.SSLEngineFactoryImpl;
+import com.linkedin.venice.security.SSLConfig;
 import com.linkedin.venice.security.SSLFactory;
 import org.apache.log4j.LogManager;
 import org.apache.log4j.Logger;
@@ -23,6 +25,27 @@ public class SslUtilsTest {
     if (osName.equalsIgnoreCase("linux") && osArch.contains("64")) {
       assertTrue(SslUtils.isConscryptAvailable(), "Conscrypt shouldn be available for 64-bit Linux");
     }
+  }
+
+  @Test
+  public void testToAlpiniSSLConfigPropagatesClientCertRequirement() {
+    SSLConfig sslConfigNotRequired = new SSLConfig();
+    sslConfigNotRequired.setSslEnabled(true);
+    sslConfigNotRequired.setSslRequireClientCerts(false);
+
+    SSLEngineFactoryImpl.Config alpiniConfig = SslUtils.toAlpiniSSLConfig(sslConfigNotRequired);
+    assertFalse(
+        alpiniConfig.doesSslRequireClientCerts(),
+        "Alpini config must not require client certs when Venice SSLConfig has doesSslRequireClientCerts()=false");
+
+    SSLConfig sslConfigRequired = new SSLConfig();
+    sslConfigRequired.setSslEnabled(true);
+    sslConfigRequired.setSslRequireClientCerts(true);
+
+    SSLEngineFactoryImpl.Config alpiniConfigRequired = SslUtils.toAlpiniSSLConfig(sslConfigRequired);
+    assertTrue(
+        alpiniConfigRequired.doesSslRequireClientCerts(),
+        "Alpini config must require client certs when Venice SSLConfig has doesSslRequireClientCerts()=true");
   }
 
   @Test
