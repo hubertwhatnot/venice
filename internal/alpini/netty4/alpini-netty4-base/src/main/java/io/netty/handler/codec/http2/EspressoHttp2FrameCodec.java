@@ -20,7 +20,7 @@ import org.apache.logging.log4j.Logger;
  * of stream creation on the server side.
  */
 public class EspressoHttp2FrameCodec extends Http2FrameCodec {
-  private static final Logger LOG = LogManager.getLogger();
+  private static final Logger LOG = LogManager.getLogger(EspressoHttp2FrameCodec.class);
 
   private static final int BLOCKED_STREAMS_REMEMBER_LIMIT = 500;
 
