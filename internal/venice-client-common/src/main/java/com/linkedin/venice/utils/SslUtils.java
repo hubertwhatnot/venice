@@ -201,6 +201,7 @@ public class SslUtils {
     config.setKeyStoreFilePath(sslConfig.getKeyStoreFilePath());
     config.setTrustStoreFilePath(sslConfig.getTrustStoreFilePath());
     config.setTrustStoreFilePassword(sslConfig.getTrustStoreFilePassword());
+    config.setSslRequireClientCerts(sslConfig.doesSslRequireClientCerts());
     return config;
   }
 

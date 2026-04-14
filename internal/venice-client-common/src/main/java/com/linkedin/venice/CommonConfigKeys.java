@@ -18,13 +18,13 @@ public class CommonConfigKeys {
   public static final String SSL_SECURE_RANDOM_IMPLEMENTATION = "ssl.secure.random.implementation";
 
   /**
-   * This config mainly control the SSL behavior inside AdminSparkServer.
+   * Controls whether SSL connections require a client certificate (mutual TLS).
    *
-   * With SSL_NEEDS_CLIENT_CERT set to false, the AdminSparkServer will not check the certificate sent by client, which
-   * should be the default behavior in venice OSS project because AdminSparkServer doesn't accept the self signed
-   * certificate created in test cases.
+   * When set to false, client certificates are requested but not required (WANT_CLIENT_AUTH),
+   * allowing clients without certificates to connect.
    *
-   * In production, we need to override this config to true to check client certificate.
+   * When set to true, a valid client certificate is mandatory (NEED_CLIENT_AUTH). This applies
+   * to both AdminSparkServer and the router's SSL factory.
    */
   public static final String SSL_NEEDS_CLIENT_CERT = "ssl.needs.client.cert";
 
