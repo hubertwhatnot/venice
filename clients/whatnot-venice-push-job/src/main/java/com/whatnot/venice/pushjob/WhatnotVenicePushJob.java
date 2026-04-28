@@ -366,7 +366,6 @@ public class WhatnotVenicePushJob {
     props.put("venice.writer.close.timeout.ms", "500");
     props.put("pubsub.producer.use.high.throughput.defaults", "true");
     props.put("push.job.status.upload.enable", "false");
-    props.put("allow.duplicate.key", "true");
     props.put("poll.job.status.interval.ms", "1000");
 
     return props;
