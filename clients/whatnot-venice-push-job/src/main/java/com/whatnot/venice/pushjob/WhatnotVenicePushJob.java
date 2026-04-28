@@ -18,7 +18,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.linkedin.avroutil1.compatibility.AvroCompatibilityHelper;
 import com.linkedin.venice.controllerapi.ControllerClient;
-import com.linkedin.venice.controllerapi.MultiSchemaResponse;
 import com.linkedin.venice.controllerapi.SchemaResponse;
 import com.linkedin.venice.hadoop.VenicePushJob;
 import java.util.ArrayList;
@@ -46,34 +45,47 @@ import org.apache.spark.sql.types.StructType;
 /**
  * Venice Push Job that reads data from Snowflake and pushes it to Venice.
  *
- * <p>Supports two value schema modes:
+ * <p>Value schema modes:
  * <ul>
- *   <li><b>Record</b> — value is a structured Avro record; each --valueFields column maps to a schema field</li>
- *   <li><b>String</b> — value is a single string; the --valueFields columns are JSON-stringified into one value</li>
+ *   <li><b>Simple</b> (default) — value schema is a record with a single {@code laser_simple_value} field.
+ *       The --valueFields columns are JSON-stringified into that field. Compatible with existing Laser behavior.</li>
+ *   <li><b>Complex</b> — value schema is a record with typed fields. Activated by passing --valueSchema.
+ *       Each Snowflake column maps to a field in the schema.</li>
  * </ul>
  *
  * <p>Flow:
  * <ol>
  *   <li>Fetch Kafka and Snowflake credentials from AWS Secrets Manager</li>
- *   <li>Fetch key/value schemas from Venice controller</li>
+ *   <li>Resolve value schema: use --valueSchema if provided, otherwise default to simple schema</li>
  *   <li>Read Snowflake table via Spark connector, write as Avro files on S3</li>
  *   <li>Run standard {@link VenicePushJob} pointing at the S3 Avro directory</li>
  * </ol>
  *
  * <p>Required args: --controllerUrl, --storeName, --sfTable, --keyField, --valueFields
- * <br>Optional args: --clusterName (default: venice-cluster0), --schemaVersionId (default: obtain latest),
+ * <br>Optional args: --clusterName (default: venice-cluster0), --valueSchema (default: simple schema),
  * --limit (default: no limit)
  *
- * <p>Example:
+ * <p>Example (simple schema):
  * <pre>
  *   spark-submit --class com.whatnot.venice.pushjob.WhatnotVenicePushJob \
  *     whatnot-venice-push-job-all.jar \
  *     --controllerUrl http://controller-lb:5555 \
- *     --clusterName venice-cluster0 \
  *     --storeName my-store \
  *     --sfTable my_snowflake_table \
  *     --keyField key \
  *     --valueFields col1,col2,col3
+ * </pre>
+ *
+ * <p>Example (complex schema):
+ * <pre>
+ *   spark-submit --class com.whatnot.venice.pushjob.WhatnotVenicePushJob \
+ *     whatnot-venice-push-job-all.jar \
+ *     --controllerUrl http://controller-lb:5555 \
+ *     --storeName my-store \
+ *     --sfTable my_snowflake_table \
+ *     --keyField key \
+ *     --valueFields col1,col2,col3 \
+ *     --valueSchema '{"type":"record","name":"MyStore","namespace":"com.whatnot.venice","fields":[...]}'
  * </pre>
  */
 public class WhatnotVenicePushJob {
@@ -85,6 +97,28 @@ public class WhatnotVenicePushJob {
   private static final String SNOWFLAKE_SECRET_NAME = "snowflake/makagonov/private-key";
 
   private static final String DEFAULT_CLUSTER_NAME = "venice-cluster0";
+
+  /** Reserved field name for the simple (JSON blob) schema mode. */
+  static final String SIMPLE_VALUE_FIELD = "laser_simple_value";
+
+  /**
+   * Returns the default simple value schema: a record with a single nullable string field.
+   * This is used when no --valueSchema is provided.
+   */
+  static String buildDefaultSimpleSchema(String storeName) {
+    String safeName = storeName.replace("-", "_");
+    return "{\"type\":\"record\",\"name\":\"" + safeName + "\"," + "\"namespace\":\"com.whatnot.venice\","
+        + "\"fields\":[{\"name\":\"" + SIMPLE_VALUE_FIELD + "\","
+        + "\"type\":[\"null\",\"string\"],\"default\":null}]}";
+  }
+
+  /**
+   * Detects whether the value schema is in simple mode (single laser_simple_value field).
+   */
+  static boolean isSimpleSchema(Schema valueSchema) {
+    return valueSchema.getType() == Schema.Type.RECORD && valueSchema.getFields().size() == 1
+        && valueSchema.getFields().get(0).name().equals(SIMPLE_VALUE_FIELD);
+  }
 
   // Snowflake connection defaults
   private static final String SF_URL = "whatnot-prod.snowflakecomputing.com";
@@ -109,20 +143,33 @@ public class WhatnotVenicePushJob {
     String snowflakePrivateKey = getSecret(SNOWFLAKE_SECRET_NAME);
     String pemKey = formatPrivateKey(snowflakePrivateKey);
 
-    // Fetch schemas from Venice controller
-    LOGGER.info("Fetching schemas from Venice controller...");
-    SchemaInfo schemaInfo = fetchSchemas(jobArgs);
-    LOGGER.info("Key schema:   {}", schemaInfo.keySchemaStr);
-    LOGGER.info("Value schema: {}", schemaInfo.valueSchemaStr);
+    // Resolve value schema: use --valueSchema if provided, otherwise default to simple schema
+    String valueSchemaStr;
+    if (jobArgs.valueSchema != null) {
+      valueSchemaStr = jobArgs.valueSchema;
+      LOGGER.info("Using provided value schema");
+    } else {
+      valueSchemaStr = buildDefaultSimpleSchema(jobArgs.storeName);
+      LOGGER.info("No --valueSchema provided, using default simple schema");
+    }
 
-    Schema valueSchema = new Schema.Parser().parse(schemaInfo.valueSchemaStr);
-    boolean valueIsString = valueSchema.getType() == Schema.Type.STRING;
-    LOGGER.info("Value schema type: {} (valueIsString={})", valueSchema.getType(), valueIsString);
+    // Fetch key schema from Venice controller
+    LOGGER.info("Fetching key schema from Venice controller...");
+    SchemaInfo schemaInfo = fetchKeySchema(jobArgs);
+    LOGGER.info("Key schema:   {}", schemaInfo.keySchemaStr);
+    LOGGER.info("Value schema: {}", valueSchemaStr);
+
+    Schema valueSchema = new Schema.Parser().parse(valueSchemaStr);
+    boolean simpleMode = isSimpleSchema(valueSchema);
+    LOGGER.info(
+        "Value schema mode: {} (simpleMode={})",
+        simpleMode ? "SIMPLE (laser_simple_value)" : "COMPLEX (typed fields)",
+        simpleMode);
 
     List<String> valueFields = Arrays.asList(jobArgs.valueFields.split(","));
     LOGGER.info("Value fields (from args): {}", valueFields);
 
-    Schema combinedSchema = buildCombinedSchema(schemaInfo.keySchemaStr, schemaInfo.valueSchemaStr);
+    Schema combinedSchema = buildCombinedSchema(schemaInfo.keySchemaStr, valueSchemaStr);
     LOGGER.info("Combined Avro schema:\n{}", combinedSchema.toString(true));
 
     // Read from Snowflake via Spark connector
@@ -204,12 +251,24 @@ public class WhatnotVenicePushJob {
     Column jsonValue = concat(lit("{"), concat_ws(",", jsonParts.toArray(new Column[0])), lit("}"));
 
     Dataset<Row> df;
-    if (valueIsString) {
-      df = rawDf.select(col("KEY"), jsonValue.alias("VALUE"));
+    if (simpleMode) {
+      // Simple mode: wrap the JSON value into a record with laser_simple_value field
+      // Combined schema: {key: string, value: {laser_simple_value: string}}
+      Column wrappedJson = concat(
+          lit("{\"key\":\""),
+          col("KEY"),
+          lit("\",\"value\":{\"" + SIMPLE_VALUE_FIELD + "\":"),
+          jsonValue,
+          lit("}}"));
+      StructType sparkSchema = (StructType) SchemaConverters.toSqlType(combinedSchema).dataType();
+      LOGGER.info("Spark schema (simple mode):\n{}", sparkSchema.treeString());
+      df = rawDf.select(from_json(wrappedJson, sparkSchema).alias("parsed")).select("parsed.*");
     } else {
+      // Complex mode: map Snowflake columns directly to typed Avro record fields
+      // Combined schema: {key: string, value: {country: string, embeddings: array<double>, ...}}
       Column wrappedJson = concat(lit("{\"key\":\""), col("KEY"), lit("\",\"value\":"), jsonValue, lit("}"));
       StructType sparkSchema = (StructType) SchemaConverters.toSqlType(combinedSchema).dataType();
-      LOGGER.info("Spark schema:\n{}", sparkSchema.treeString());
+      LOGGER.info("Spark schema (complex mode):\n{}", sparkSchema.treeString());
       df = rawDf.select(from_json(wrappedJson, sparkSchema).alias("parsed")).select("parsed.*");
     }
 
@@ -249,32 +308,16 @@ public class WhatnotVenicePushJob {
   }
 
   /**
-   * Fetches key and value schemas from the Venice controller.
-   * If schemaVersionId is -1, automatically resolves to the latest value schema.
+   * Fetches the key schema from the Venice controller.
+   * Value schema is resolved separately (from --valueSchema arg or default).
    */
-  private static SchemaInfo fetchSchemas(JobArgs jobArgs) {
+  private static SchemaInfo fetchKeySchema(JobArgs jobArgs) {
     try (ControllerClient client = new ControllerClient(jobArgs.clusterName, jobArgs.controllerUrl)) {
       SchemaResponse keyResp = client.getKeySchema(jobArgs.storeName);
       if (keyResp.isError()) {
         throw new RuntimeException("Failed to get key schema: " + keyResp.getError());
       }
-      int schemaVersionId = jobArgs.schemaVersionId;
-      if (schemaVersionId == -1) {
-        MultiSchemaResponse allSchemas = client.getAllValueSchema(jobArgs.storeName);
-        if (allSchemas.isError()) {
-          throw new RuntimeException("Failed to get all value schemas: " + allSchemas.getError());
-        }
-        MultiSchemaResponse.Schema[] schemas = allSchemas.getSchemas();
-        if (schemas == null || schemas.length == 0) {
-          throw new RuntimeException("No value schemas found for store: " + jobArgs.storeName);
-        }
-        schemaVersionId = Arrays.stream(schemas).mapToInt(MultiSchemaResponse.Schema::getId).max().getAsInt();
-      }
-      SchemaResponse valueResp = client.getValueSchema(jobArgs.storeName, schemaVersionId);
-      if (valueResp.isError()) {
-        throw new RuntimeException("Failed to get value schema (id=" + schemaVersionId + "): " + valueResp.getError());
-      }
-      return new SchemaInfo(keyResp.getSchemaStr(), valueResp.getSchemaStr());
+      return new SchemaInfo(keyResp.getSchemaStr());
     }
   }
 
@@ -337,7 +380,7 @@ public class WhatnotVenicePushJob {
         argMap.get("--controllerUrl"),
         argMap.getOrDefault("--clusterName", DEFAULT_CLUSTER_NAME),
         argMap.get("--storeName"),
-        Integer.parseInt(argMap.getOrDefault("--schemaVersionId", "-1")),
+        argMap.getOrDefault("--valueSchema", null),
         argMap.get("--sfTable"),
         argMap.get("--keyField"),
         argMap.get("--valueFields"),
@@ -369,23 +412,21 @@ public class WhatnotVenicePushJob {
 
   static class SchemaInfo {
     final String keySchemaStr;
-    final String valueSchemaStr;
 
-    SchemaInfo(String keySchemaStr, String valueSchemaStr) {
+    SchemaInfo(String keySchemaStr) {
       this.keySchemaStr = keySchemaStr;
-      this.valueSchemaStr = valueSchemaStr;
     }
   }
 
   static class JobArgs {
     private static final String USAGE = "Usage: --controllerUrl <url> --storeName <store> --sfTable <table> "
         + "--keyField <field> --valueFields <f1,f2,...> "
-        + "[--clusterName <cluster>] [--schemaVersionId <id>] [--limit <n>]";
+        + "[--clusterName <cluster>] [--valueSchema <json>] [--limit <n>]";
 
     final String controllerUrl;
     final String clusterName;
     final String storeName;
-    final int schemaVersionId;
+    final String valueSchema; // null = use default simple schema
     final String sfTable;
     final String keyField;
     final String valueFields;
@@ -395,7 +436,7 @@ public class WhatnotVenicePushJob {
         String controllerUrl,
         String clusterName,
         String storeName,
-        int schemaVersionId,
+        String valueSchema,
         String sfTable,
         String keyField,
         String valueFields,
@@ -406,7 +447,7 @@ public class WhatnotVenicePushJob {
       this.controllerUrl = controllerUrl;
       this.clusterName = clusterName;
       this.storeName = storeName;
-      this.schemaVersionId = schemaVersionId;
+      this.valueSchema = valueSchema;
       this.sfTable = sfTable;
       this.keyField = keyField;
       this.valueFields = valueFields;
