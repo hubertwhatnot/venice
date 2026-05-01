@@ -92,9 +92,8 @@ public class WhatnotVenicePushJob {
   private static final Logger LOGGER = LogManager.getLogger(WhatnotVenicePushJob.class);
 
   private static final String AWS_REGION = "us-east-1";
-  private static final String KAFKA_SECRET_NAME = "venice-kafka-credentials";
-  // TODO (makagonov) create separate SF credentials for Venice EMR jobs
-  private static final String SNOWFLAKE_SECRET_NAME = "snowflake/makagonov/private-key";
+  private static final String KAFKA_SECRET_NAME = "confluent/main_cluster/venice_sa_6XlwyLcxmcT89cLR_api_key";
+  private static final String SNOWFLAKE_SECRET_NAME = "snowflake/venice_vpj/private-key";
 
   private static final String DEFAULT_CLUSTER_NAME = "venice-cluster0";
 
@@ -122,14 +121,13 @@ public class WhatnotVenicePushJob {
 
   // Snowflake connection defaults
   private static final String SF_URL = "whatnot-prod.snowflakecomputing.com";
-  private static final String SF_USER = "sergey.makagonov@whatnot.com";
-  private static final String SF_WAREHOUSE = "ANALYTICS";
+  private static final String SF_USER = "VENICE_USER";
+  private static final String SF_WAREHOUSE = "VENICE_WH";
   private static final String SF_DATABASE = "DBT";
   private static final String SF_SCHEMA = "PRODUCTS";
-  private static final String SF_ROLE = "SNOWFLAKE_DEVELOPER";
+  private static final String SF_ROLE = "VENICE_ROLE";
 
-  // TODO (makagonov) create a new bucket in Data account with sub-dirs per env
-  private static final String S3_BASE_PATH = "s3://mlflow-poc-test/makagonov/";
+  private static final String S3_BASE_PATH = "s3://use1-dev-venice-s3/";
 
   public static void main(String[] args) {
     JobArgs jobArgs = parseArgs(args);
@@ -396,7 +394,7 @@ public class WhatnotVenicePushJob {
   private static KafkaCredentials parseKafkaCredentials(String secretJson) {
     try {
       JsonNode node = new ObjectMapper().readTree(secretJson);
-      return new KafkaCredentials(node.get("username").asText(), node.get("password").asText());
+      return new KafkaCredentials(node.get("api_key").asText(), node.get("api_secret").asText());
     } catch (Exception e) {
       throw new RuntimeException("Failed to parse Kafka credentials JSON", e);
     }
