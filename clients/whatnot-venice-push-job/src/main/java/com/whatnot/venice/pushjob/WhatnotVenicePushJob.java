@@ -12,8 +12,13 @@ import static org.apache.spark.sql.functions.when;
 
 import com.amazonaws.services.secretsmanager.AWSSecretsManager;
 import com.amazonaws.services.secretsmanager.AWSSecretsManagerClientBuilder;
+import com.amazonaws.services.secretsmanager.model.Filter;
+import com.amazonaws.services.secretsmanager.model.FilterNameStringType;
 import com.amazonaws.services.secretsmanager.model.GetSecretValueRequest;
 import com.amazonaws.services.secretsmanager.model.GetSecretValueResult;
+import com.amazonaws.services.secretsmanager.model.ListSecretsRequest;
+import com.amazonaws.services.secretsmanager.model.ListSecretsResult;
+import com.amazonaws.services.secretsmanager.model.SecretListEntry;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.linkedin.avroutil1.compatibility.AvroCompatibilityHelper;
@@ -92,7 +97,7 @@ public class WhatnotVenicePushJob {
   private static final Logger LOGGER = LogManager.getLogger(WhatnotVenicePushJob.class);
 
   private static final String AWS_REGION = "us-east-1";
-  private static final String KAFKA_SECRET_NAME = "confluent/main_cluster/venice_sa_6XlwyLcxmcT89cLR_api_key";
+  private static final String KAFKA_SECRET_NAME_PREFIX = "confluent/main_cluster/venice_sa_";
   private static final String SNOWFLAKE_SECRET_NAME = "snowflake/venice_vpj/private-key";
 
   private static final String DEFAULT_CLUSTER_NAME = "venice-cluster0";
@@ -132,8 +137,10 @@ public class WhatnotVenicePushJob {
   public static void main(String[] args) {
     JobArgs jobArgs = parseArgs(args);
 
-    LOGGER.info("Fetching Kafka credentials from Secrets Manager...");
-    String kafkaSecret = getSecret(KAFKA_SECRET_NAME);
+    LOGGER.info("Resolving Kafka credentials secret by prefix '{}'...", KAFKA_SECRET_NAME_PREFIX);
+    String kafkaSecretName = resolveSecretNameByPrefix(KAFKA_SECRET_NAME_PREFIX);
+    LOGGER.info("Resolved Kafka secret: {}", kafkaSecretName);
+    String kafkaSecret = getSecret(kafkaSecretName);
     KafkaCredentials kafkaCreds = parseKafkaCredentials(kafkaSecret);
     LOGGER.info("Kafka credentials retrieved successfully");
 
@@ -389,6 +396,30 @@ public class WhatnotVenicePushJob {
     AWSSecretsManager client = AWSSecretsManagerClientBuilder.standard().withRegion(AWS_REGION).build();
     GetSecretValueResult result = client.getSecretValue(new GetSecretValueRequest().withSecretId(secretName));
     return result.getSecretString();
+  }
+
+  private static String resolveSecretNameByPrefix(String prefix) {
+    AWSSecretsManager client = AWSSecretsManagerClientBuilder.standard().withRegion(AWS_REGION).build();
+    ListSecretsRequest request =
+        new ListSecretsRequest().withFilters(new Filter().withKey(FilterNameStringType.Name).withValues(prefix));
+    List<String> matches = new ArrayList<>();
+    String nextToken = null;
+    do {
+      ListSecretsResult result = client.listSecrets(request.withNextToken(nextToken));
+      for (SecretListEntry entry: result.getSecretList()) {
+        if (entry.getName().startsWith(prefix)) {
+          matches.add(entry.getName());
+        }
+      }
+      nextToken = result.getNextToken();
+    } while (nextToken != null);
+
+    if (matches.size() != 1) {
+      throw new RuntimeException(
+          "Expected exactly one Secrets Manager secret with prefix '" + prefix + "', found " + matches.size() + ": "
+              + matches);
+    }
+    return matches.get(0);
   }
 
   private static KafkaCredentials parseKafkaCredentials(String secretJson) {
