@@ -132,8 +132,6 @@ public class WhatnotVenicePushJob {
   private static final String SF_SCHEMA = "PRODUCTS";
   private static final String SF_ROLE = "VENICE_ROLE";
 
-  private static final String S3_BASE_PATH = "s3://use1-dev-venice-s3/";
-
   public static void main(String[] args) {
     JobArgs jobArgs = parseArgs(args);
 
@@ -279,7 +277,7 @@ public class WhatnotVenicePushJob {
 
     // Write Avro files to S3
     String runId = UUID.randomUUID().toString();
-    String avroOutputPath = S3_BASE_PATH + jobArgs.sfTable + "/" + runId + "/";
+    String avroOutputPath = jobArgs.s3BasePath + "avro/" + jobArgs.sfTable + "/" + runId + "/";
 
     LOGGER.info("Writing Avro to {}", avroOutputPath);
     df.write().format("avro").option("avroSchema", combinedSchema.toString()).save(avroOutputPath);
@@ -389,6 +387,7 @@ public class WhatnotVenicePushJob {
         argMap.get("--sfTable"),
         argMap.get("--keyField"),
         argMap.get("--valueFields"),
+        argMap.get("--s3BasePath"),
         Integer.parseInt(argMap.getOrDefault("--limit", "-1")));
   }
 
@@ -450,7 +449,7 @@ public class WhatnotVenicePushJob {
   static class JobArgs {
     private static final String USAGE = "Usage: --controllerUrl <url> --storeName <store> --sfTable <table> "
         + "--keyField <field> --valueFields <f1,f2,...> "
-        + "[--clusterName <cluster>] [--valueSchema <json>] [--limit <n>]";
+        + "[--clusterName <cluster>] [--valueSchema <json>] [--s3BasePath <s3://bucket/>] [--limit <n>]";
 
     final String controllerUrl;
     final String clusterName;
@@ -459,6 +458,7 @@ public class WhatnotVenicePushJob {
     final String sfTable;
     final String keyField;
     final String valueFields;
+    final String s3BasePath;
     final int limit; // -1 = no limit
 
     JobArgs(
@@ -469,8 +469,10 @@ public class WhatnotVenicePushJob {
         String sfTable,
         String keyField,
         String valueFields,
+        String s3BasePath,
         int limit) {
-      if (controllerUrl == null || storeName == null || sfTable == null || keyField == null || valueFields == null) {
+      if (controllerUrl == null || storeName == null || sfTable == null || keyField == null || valueFields == null
+          || s3BasePath == null) {
         throw new IllegalArgumentException("Missing required arguments. " + USAGE);
       }
       this.controllerUrl = controllerUrl;
@@ -480,6 +482,7 @@ public class WhatnotVenicePushJob {
       this.sfTable = sfTable;
       this.keyField = keyField;
       this.valueFields = valueFields;
+      this.s3BasePath = s3BasePath.endsWith("/") ? s3BasePath : s3BasePath + "/";
       this.limit = limit;
     }
   }
