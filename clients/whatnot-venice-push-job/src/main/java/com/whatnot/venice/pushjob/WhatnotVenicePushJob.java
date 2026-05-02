@@ -12,8 +12,13 @@ import static org.apache.spark.sql.functions.when;
 
 import com.amazonaws.services.secretsmanager.AWSSecretsManager;
 import com.amazonaws.services.secretsmanager.AWSSecretsManagerClientBuilder;
+import com.amazonaws.services.secretsmanager.model.Filter;
+import com.amazonaws.services.secretsmanager.model.FilterNameStringType;
 import com.amazonaws.services.secretsmanager.model.GetSecretValueRequest;
 import com.amazonaws.services.secretsmanager.model.GetSecretValueResult;
+import com.amazonaws.services.secretsmanager.model.ListSecretsRequest;
+import com.amazonaws.services.secretsmanager.model.ListSecretsResult;
+import com.amazonaws.services.secretsmanager.model.SecretListEntry;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.linkedin.avroutil1.compatibility.AvroCompatibilityHelper;
@@ -92,9 +97,8 @@ public class WhatnotVenicePushJob {
   private static final Logger LOGGER = LogManager.getLogger(WhatnotVenicePushJob.class);
 
   private static final String AWS_REGION = "us-east-1";
-  private static final String KAFKA_SECRET_NAME = "venice-kafka-credentials";
-  // TODO (makagonov) create separate SF credentials for Venice EMR jobs
-  private static final String SNOWFLAKE_SECRET_NAME = "snowflake/makagonov/private-key";
+  private static final String KAFKA_SECRET_NAME_PREFIX = "confluent/main_cluster/venice_sa_";
+  private static final String SNOWFLAKE_SECRET_NAME = "snowflake/venice_vpj/private-key";
 
   private static final String DEFAULT_CLUSTER_NAME = "venice-cluster0";
 
@@ -122,20 +126,19 @@ public class WhatnotVenicePushJob {
 
   // Snowflake connection defaults
   private static final String SF_URL = "whatnot-prod.snowflakecomputing.com";
-  private static final String SF_USER = "sergey.makagonov@whatnot.com";
-  private static final String SF_WAREHOUSE = "ANALYTICS";
+  private static final String SF_USER = "VENICE_USER";
+  private static final String SF_WAREHOUSE = "VENICE_WH";
   private static final String SF_DATABASE = "DBT";
   private static final String SF_SCHEMA = "PRODUCTS";
-  private static final String SF_ROLE = "SNOWFLAKE_DEVELOPER";
-
-  // TODO (makagonov) create a new bucket in Data account with sub-dirs per env
-  private static final String S3_BASE_PATH = "s3://mlflow-poc-test/makagonov/";
+  private static final String SF_ROLE = "VENICE_ROLE";
 
   public static void main(String[] args) {
     JobArgs jobArgs = parseArgs(args);
 
-    LOGGER.info("Fetching Kafka credentials from Secrets Manager...");
-    String kafkaSecret = getSecret(KAFKA_SECRET_NAME);
+    LOGGER.info("Resolving Kafka credentials secret by prefix '{}'...", KAFKA_SECRET_NAME_PREFIX);
+    String kafkaSecretName = resolveSecretNameByPrefix(KAFKA_SECRET_NAME_PREFIX);
+    LOGGER.info("Resolved Kafka secret: {}", kafkaSecretName);
+    String kafkaSecret = getSecret(kafkaSecretName);
     KafkaCredentials kafkaCreds = parseKafkaCredentials(kafkaSecret);
     LOGGER.info("Kafka credentials retrieved successfully");
 
@@ -274,7 +277,7 @@ public class WhatnotVenicePushJob {
 
     // Write Avro files to S3
     String runId = UUID.randomUUID().toString();
-    String avroOutputPath = S3_BASE_PATH + jobArgs.sfTable + "/" + runId + "/";
+    String avroOutputPath = jobArgs.s3BasePath + "avro/" + jobArgs.sfTable + "/" + runId + "/";
 
     LOGGER.info("Writing Avro to {}", avroOutputPath);
     df.write().format("avro").option("avroSchema", combinedSchema.toString()).save(avroOutputPath);
@@ -384,6 +387,7 @@ public class WhatnotVenicePushJob {
         argMap.get("--sfTable"),
         argMap.get("--keyField"),
         argMap.get("--valueFields"),
+        argMap.get("--s3BasePath"),
         Integer.parseInt(argMap.getOrDefault("--limit", "-1")));
   }
 
@@ -393,10 +397,34 @@ public class WhatnotVenicePushJob {
     return result.getSecretString();
   }
 
+  private static String resolveSecretNameByPrefix(String prefix) {
+    AWSSecretsManager client = AWSSecretsManagerClientBuilder.standard().withRegion(AWS_REGION).build();
+    ListSecretsRequest request =
+        new ListSecretsRequest().withFilters(new Filter().withKey(FilterNameStringType.Name).withValues(prefix));
+    List<String> matches = new ArrayList<>();
+    String nextToken = null;
+    do {
+      ListSecretsResult result = client.listSecrets(request.withNextToken(nextToken));
+      for (SecretListEntry entry: result.getSecretList()) {
+        if (entry.getName().startsWith(prefix)) {
+          matches.add(entry.getName());
+        }
+      }
+      nextToken = result.getNextToken();
+    } while (nextToken != null);
+
+    if (matches.size() != 1) {
+      throw new RuntimeException(
+          "Expected exactly one Secrets Manager secret with prefix '" + prefix + "', found " + matches.size() + ": "
+              + matches);
+    }
+    return matches.get(0);
+  }
+
   private static KafkaCredentials parseKafkaCredentials(String secretJson) {
     try {
       JsonNode node = new ObjectMapper().readTree(secretJson);
-      return new KafkaCredentials(node.get("username").asText(), node.get("password").asText());
+      return new KafkaCredentials(node.get("api_key").asText(), node.get("api_secret").asText());
     } catch (Exception e) {
       throw new RuntimeException("Failed to parse Kafka credentials JSON", e);
     }
@@ -421,7 +449,7 @@ public class WhatnotVenicePushJob {
   static class JobArgs {
     private static final String USAGE = "Usage: --controllerUrl <url> --storeName <store> --sfTable <table> "
         + "--keyField <field> --valueFields <f1,f2,...> "
-        + "[--clusterName <cluster>] [--valueSchema <json>] [--limit <n>]";
+        + "[--clusterName <cluster>] [--valueSchema <json>] [--s3BasePath <s3://bucket/>] [--limit <n>]";
 
     final String controllerUrl;
     final String clusterName;
@@ -430,6 +458,7 @@ public class WhatnotVenicePushJob {
     final String sfTable;
     final String keyField;
     final String valueFields;
+    final String s3BasePath;
     final int limit; // -1 = no limit
 
     JobArgs(
@@ -440,8 +469,10 @@ public class WhatnotVenicePushJob {
         String sfTable,
         String keyField,
         String valueFields,
+        String s3BasePath,
         int limit) {
-      if (controllerUrl == null || storeName == null || sfTable == null || keyField == null || valueFields == null) {
+      if (controllerUrl == null || storeName == null || sfTable == null || keyField == null || valueFields == null
+          || s3BasePath == null) {
         throw new IllegalArgumentException("Missing required arguments. " + USAGE);
       }
       this.controllerUrl = controllerUrl;
@@ -451,6 +482,7 @@ public class WhatnotVenicePushJob {
       this.sfTable = sfTable;
       this.keyField = keyField;
       this.valueFields = valueFields;
+      this.s3BasePath = s3BasePath.endsWith("/") ? s3BasePath : s3BasePath + "/";
       this.limit = limit;
     }
   }
