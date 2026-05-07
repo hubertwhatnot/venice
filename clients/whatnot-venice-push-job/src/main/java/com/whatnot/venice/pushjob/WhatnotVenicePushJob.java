@@ -370,6 +370,9 @@ public class WhatnotVenicePushJob {
     props.put("pubsub.producer.use.high.throughput.defaults", "true");
     props.put("push.job.status.upload.enable", "false");
     props.put("poll.job.status.interval.ms", "1000");
+    if (jobArgs.allowDuplicateKey) {
+      props.put("allow.duplicate.key", "true");
+    }
 
     return props;
   }
@@ -388,7 +391,8 @@ public class WhatnotVenicePushJob {
         argMap.get("--keyField"),
         argMap.get("--valueFields"),
         argMap.get("--s3BasePath"),
-        Integer.parseInt(argMap.getOrDefault("--limit", "-1")));
+        Integer.parseInt(argMap.getOrDefault("--limit", "-1")),
+        Boolean.parseBoolean(argMap.getOrDefault("--allowDuplicateKey", "false")));
   }
 
   private static String getSecret(String secretName) {
@@ -449,7 +453,8 @@ public class WhatnotVenicePushJob {
   static class JobArgs {
     private static final String USAGE = "Usage: --controllerUrl <url> --storeName <store> --sfTable <table> "
         + "--keyField <field> --valueFields <f1,f2,...> "
-        + "[--clusterName <cluster>] [--valueSchema <json>] [--s3BasePath <s3://bucket/>] [--limit <n>]";
+        + "[--clusterName <cluster>] [--valueSchema <json>] [--s3BasePath <s3://bucket/>] [--limit <n>] "
+        + "[--allowDuplicateKey <true|false>]";
 
     final String controllerUrl;
     final String clusterName;
@@ -460,6 +465,7 @@ public class WhatnotVenicePushJob {
     final String valueFields;
     final String s3BasePath;
     final int limit; // -1 = no limit
+    final boolean allowDuplicateKey;
 
     JobArgs(
         String controllerUrl,
@@ -470,7 +476,8 @@ public class WhatnotVenicePushJob {
         String keyField,
         String valueFields,
         String s3BasePath,
-        int limit) {
+        int limit,
+        boolean allowDuplicateKey) {
       if (controllerUrl == null || storeName == null || sfTable == null || keyField == null || valueFields == null
           || s3BasePath == null) {
         throw new IllegalArgumentException("Missing required arguments. " + USAGE);
@@ -484,6 +491,7 @@ public class WhatnotVenicePushJob {
       this.valueFields = valueFields;
       this.s3BasePath = s3BasePath.endsWith("/") ? s3BasePath : s3BasePath + "/";
       this.limit = limit;
+      this.allowDuplicateKey = allowDuplicateKey;
     }
   }
 
