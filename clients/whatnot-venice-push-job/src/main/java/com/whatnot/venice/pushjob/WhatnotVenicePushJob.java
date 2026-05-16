@@ -22,10 +22,12 @@ import com.amazonaws.services.secretsmanager.model.SecretListEntry;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.linkedin.avroutil1.compatibility.AvroCompatibilityHelper;
+import com.linkedin.venice.compression.CompressionStrategy;
 import com.linkedin.venice.controllerapi.ControllerClient;
-import com.linkedin.venice.controllerapi.NewStoreResponse;
+import com.linkedin.venice.controllerapi.ControllerResponse;
 import com.linkedin.venice.controllerapi.SchemaResponse;
 import com.linkedin.venice.controllerapi.StoreResponse;
+import com.linkedin.venice.controllerapi.UpdateStoreQueryParams;
 import com.linkedin.venice.hadoop.VenicePushJob;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -109,6 +111,12 @@ public class WhatnotVenicePushJob {
 
   /** Owner registered on stores auto-created by this job. */
   private static final String STORE_OWNER = "data-infrastructure";
+
+  /** Default compression strategy applied to stores auto-created by this job. */
+  private static final CompressionStrategy DEFAULT_COMPRESSION_STRATEGY = CompressionStrategy.GZIP;
+
+  /** Default batch-get key limit applied to stores auto-created by this job (router default is 500). */
+  private static final int DEFAULT_BATCH_GET_LIMIT = 10_000;
 
   /** Reserved field name for the simple (JSON blob) schema mode. */
   static final String SIMPLE_VALUE_FIELD = "laser_simple_value";
@@ -322,8 +330,9 @@ public class WhatnotVenicePushJob {
 
   /**
    * Verifies the store exists. If it doesn't and {@code --createStoreIfNotExists} is set, creates it
-   * with a default {@code "string"} key schema and the resolved value schema. Otherwise lets the
-   * subsequent key-schema fetch surface the error.
+   * with a default {@code "string"} key schema, the resolved value schema, and Whatnot defaults
+   * for compression strategy and batch-get limit. Otherwise lets the subsequent key-schema fetch
+   * surface the error.
    */
   private static void ensureStoreExists(JobArgs jobArgs, String valueSchemaStr) {
     try (ControllerClient client = new ControllerClient(jobArgs.clusterName, jobArgs.controllerUrl)) {
@@ -336,14 +345,18 @@ public class WhatnotVenicePushJob {
         LOGGER.info("Store '{}' not found (controller said: {})", jobArgs.storeName, storeResp.getError());
         return;
       }
+      UpdateStoreQueryParams params = new UpdateStoreQueryParams().setCompressionStrategy(DEFAULT_COMPRESSION_STRATEGY)
+          .setBatchGetLimit(DEFAULT_BATCH_GET_LIMIT);
       LOGGER.info(
-          "Store '{}' not found; creating with owner='{}', keySchema={}, valueSchema={}",
+          "Store '{}' not found; creating with owner='{}', keySchema={}, valueSchema={}, compression={}, batchGetLimit={}",
           jobArgs.storeName,
           STORE_OWNER,
           DEFAULT_KEY_SCHEMA,
-          valueSchemaStr);
-      NewStoreResponse createResp =
-          client.createNewStore(jobArgs.storeName, STORE_OWNER, DEFAULT_KEY_SCHEMA, valueSchemaStr);
+          valueSchemaStr,
+          DEFAULT_COMPRESSION_STRATEGY,
+          DEFAULT_BATCH_GET_LIMIT);
+      ControllerResponse createResp = client
+          .createNewStoreWithParameters(jobArgs.storeName, STORE_OWNER, DEFAULT_KEY_SCHEMA, valueSchemaStr, params);
       if (createResp.isError()) {
         throw new RuntimeException("Failed to create store '" + jobArgs.storeName + "': " + createResp.getError());
       }
