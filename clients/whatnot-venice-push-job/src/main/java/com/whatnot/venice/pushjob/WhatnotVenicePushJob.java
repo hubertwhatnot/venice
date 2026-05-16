@@ -23,7 +23,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.linkedin.avroutil1.compatibility.AvroCompatibilityHelper;
 import com.linkedin.venice.controllerapi.ControllerClient;
+import com.linkedin.venice.controllerapi.NewStoreResponse;
 import com.linkedin.venice.controllerapi.SchemaResponse;
+import com.linkedin.venice.controllerapi.StoreResponse;
 import com.linkedin.venice.hadoop.VenicePushJob;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -102,6 +104,12 @@ public class WhatnotVenicePushJob {
 
   private static final String DEFAULT_CLUSTER_NAME = "venice-cluster0";
 
+  /** Default key schema used when auto-creating a store (matches the {@code key::varchar} cast in the SELECT query). */
+  private static final String DEFAULT_KEY_SCHEMA = "\"string\"";
+
+  /** Owner registered on stores auto-created by this job. */
+  private static final String STORE_OWNER = "data-infrastructure";
+
   /** Reserved field name for the simple (JSON blob) schema mode. */
   static final String SIMPLE_VALUE_FIELD = "laser_simple_value";
 
@@ -155,6 +163,8 @@ public class WhatnotVenicePushJob {
       valueSchemaStr = buildDefaultSimpleSchema(jobArgs.storeName);
       LOGGER.info("No --valueSchema provided, using default simple schema");
     }
+
+    ensureStoreExists(jobArgs, valueSchemaStr);
 
     // Fetch key schema from Venice controller
     LOGGER.info("Fetching key schema from Venice controller...");
@@ -311,6 +321,37 @@ public class WhatnotVenicePushJob {
   }
 
   /**
+   * Verifies the store exists. If it doesn't and {@code --createStoreIfNotExists} is set, creates it
+   * with a default {@code "string"} key schema and the resolved value schema. Otherwise lets the
+   * subsequent key-schema fetch surface the error.
+   */
+  private static void ensureStoreExists(JobArgs jobArgs, String valueSchemaStr) {
+    try (ControllerClient client = new ControllerClient(jobArgs.clusterName, jobArgs.controllerUrl)) {
+      StoreResponse storeResp = client.getStore(jobArgs.storeName);
+      if (!storeResp.isError()) {
+        LOGGER.info("Store '{}' exists; proceeding with push", jobArgs.storeName);
+        return;
+      }
+      if (!jobArgs.createStoreIfNotExists) {
+        LOGGER.info("Store '{}' not found (controller said: {})", jobArgs.storeName, storeResp.getError());
+        return;
+      }
+      LOGGER.info(
+          "Store '{}' not found; creating with owner='{}', keySchema={}, valueSchema={}",
+          jobArgs.storeName,
+          STORE_OWNER,
+          DEFAULT_KEY_SCHEMA,
+          valueSchemaStr);
+      NewStoreResponse createResp =
+          client.createNewStore(jobArgs.storeName, STORE_OWNER, DEFAULT_KEY_SCHEMA, valueSchemaStr);
+      if (createResp.isError()) {
+        throw new RuntimeException("Failed to create store '" + jobArgs.storeName + "': " + createResp.getError());
+      }
+      LOGGER.info("Store '{}' created", jobArgs.storeName);
+    }
+  }
+
+  /**
    * Fetches the key schema from the Venice controller.
    * Value schema is resolved separately (from --valueSchema arg or default).
    */
@@ -392,7 +433,8 @@ public class WhatnotVenicePushJob {
         argMap.get("--valueFields"),
         argMap.get("--s3BasePath"),
         Integer.parseInt(argMap.getOrDefault("--limit", "-1")),
-        Boolean.parseBoolean(argMap.getOrDefault("--allowDuplicateKey", "false")));
+        Boolean.parseBoolean(argMap.getOrDefault("--allowDuplicateKey", "false")),
+        Boolean.parseBoolean(argMap.getOrDefault("--createStoreIfNotExists", "false")));
   }
 
   private static String getSecret(String secretName) {
@@ -454,7 +496,7 @@ public class WhatnotVenicePushJob {
     private static final String USAGE = "Usage: --controllerUrl <url> --storeName <store> --sfTable <table> "
         + "--keyField <field> --valueFields <f1,f2,...> "
         + "[--clusterName <cluster>] [--valueSchema <json>] [--s3BasePath <s3://bucket/>] [--limit <n>] "
-        + "[--allowDuplicateKey <true|false>]";
+        + "[--allowDuplicateKey <true|false>] [--createStoreIfNotExists <true|false>]";
 
     final String controllerUrl;
     final String clusterName;
@@ -466,6 +508,7 @@ public class WhatnotVenicePushJob {
     final String s3BasePath;
     final int limit; // -1 = no limit
     final boolean allowDuplicateKey;
+    final boolean createStoreIfNotExists;
 
     JobArgs(
         String controllerUrl,
@@ -477,7 +520,8 @@ public class WhatnotVenicePushJob {
         String valueFields,
         String s3BasePath,
         int limit,
-        boolean allowDuplicateKey) {
+        boolean allowDuplicateKey,
+        boolean createStoreIfNotExists) {
       if (controllerUrl == null || storeName == null || sfTable == null || keyField == null || valueFields == null
           || s3BasePath == null) {
         throw new IllegalArgumentException("Missing required arguments. " + USAGE);
@@ -492,6 +536,7 @@ public class WhatnotVenicePushJob {
       this.s3BasePath = s3BasePath.endsWith("/") ? s3BasePath : s3BasePath + "/";
       this.limit = limit;
       this.allowDuplicateKey = allowDuplicateKey;
+      this.createStoreIfNotExists = createStoreIfNotExists;
     }
   }
 
