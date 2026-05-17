@@ -144,8 +144,8 @@ public class WhatnotVenicePushJob {
   private static final String SF_URL = "whatnot-prod.snowflakecomputing.com";
   private static final String SF_USER = "VENICE_USER";
   private static final String SF_WAREHOUSE = "VENICE_WH";
-  private static final String SF_DATABASE = "DBT";
-  private static final String SF_SCHEMA = "PRODUCTS";
+  private static final String DEFAULT_SF_DATABASE = "DBT";
+  private static final String DEFAULT_SF_SCHEMA = "PRODUCTS";
   private static final String SF_ROLE = "VENICE_ROLE";
 
   public static void main(String[] args) {
@@ -196,7 +196,13 @@ public class WhatnotVenicePushJob {
     // Read from Snowflake via Spark connector
     SparkSession spark = SparkSession.builder().appName("Whatnot Venice Push Job").getOrCreate();
 
-    String selectQuery = buildSelectQuery(jobArgs.sfTable, jobArgs.keyField, valueFields, jobArgs.limit);
+    String selectQuery = buildSelectQuery(
+        jobArgs.sfDatabase,
+        jobArgs.sfSchema,
+        jobArgs.sfTable,
+        jobArgs.keyField,
+        valueFields,
+        jobArgs.limit);
     LOGGER.info("Snowflake query:\n{}", selectQuery);
 
     Map<String, String> sfOptions = new HashMap<>();
@@ -204,8 +210,8 @@ public class WhatnotVenicePushJob {
     sfOptions.put("sfUser", SF_USER);
     sfOptions.put("pem_private_key", pemKey);
     sfOptions.put("sfWarehouse", SF_WAREHOUSE);
-    sfOptions.put("sfDatabase", SF_DATABASE);
-    sfOptions.put("sfSchema", SF_SCHEMA);
+    sfOptions.put("sfDatabase", jobArgs.sfDatabase);
+    sfOptions.put("sfSchema", jobArgs.sfSchema);
     sfOptions.put("sfRole", SF_ROLE);
     sfOptions.put("JSON_INDENT", "0");
 
@@ -219,8 +225,8 @@ public class WhatnotVenicePushJob {
     // We query INFORMATION_SCHEMA.COLUMNS to identify them, then splice their values in as-is
     // instead of passing them through to_json (which would quote-escape the JSON string, producing \n for newlines).
     String colList = valueFields.stream().map(f -> "'" + f.toUpperCase() + "'").collect(Collectors.joining(","));
-    String typeQuery = "SELECT COLUMN_NAME, DATA_TYPE FROM " + SF_DATABASE + ".INFORMATION_SCHEMA.COLUMNS"
-        + " WHERE TABLE_SCHEMA = '" + SF_SCHEMA + "' AND TABLE_NAME = '" + jobArgs.sfTable.toUpperCase() + "'"
+    String typeQuery = "SELECT COLUMN_NAME, DATA_TYPE FROM " + jobArgs.sfDatabase + ".INFORMATION_SCHEMA.COLUMNS"
+        + " WHERE TABLE_SCHEMA = '" + jobArgs.sfSchema + "' AND TABLE_NAME = '" + jobArgs.sfTable.toUpperCase() + "'"
         + " AND COLUMN_NAME IN (" + colList + ")" + " AND DATA_TYPE IN ('VARIANT', 'ARRAY', 'OBJECT')";
     LOGGER.info("Querying SF column types:\n{}", typeQuery);
 
@@ -315,13 +321,19 @@ public class WhatnotVenicePushJob {
    * No JSON assembly in Snowflake -- just columnar data transfer.
    * JSON assembly happens in Spark via to_json(struct(...)).
    */
-  static String buildSelectQuery(String sfTable, String keyField, List<String> valueFields, int limit) {
+  static String buildSelectQuery(
+      String sfDatabase,
+      String sfSchema,
+      String sfTable,
+      String keyField,
+      List<String> valueFields,
+      int limit) {
     StringBuilder sb = new StringBuilder();
     sb.append("SELECT ").append(keyField).append("::varchar AS KEY");
     for (String field: valueFields) {
       sb.append(", ").append(field);
     }
-    sb.append("\nFROM ").append(SF_DATABASE).append(".").append(SF_SCHEMA).append(".").append(sfTable);
+    sb.append("\nFROM ").append(sfDatabase).append(".").append(sfSchema).append(".").append(sfTable);
     if (limit > 0) {
       sb.append("\nLIMIT ").append(limit);
     }
@@ -441,6 +453,8 @@ public class WhatnotVenicePushJob {
         argMap.getOrDefault("--clusterName", DEFAULT_CLUSTER_NAME),
         argMap.get("--storeName"),
         argMap.getOrDefault("--valueSchema", null),
+        argMap.getOrDefault("--sfDatabase", DEFAULT_SF_DATABASE),
+        argMap.getOrDefault("--sfSchema", DEFAULT_SF_SCHEMA),
         argMap.get("--sfTable"),
         argMap.get("--keyField"),
         argMap.get("--valueFields"),
@@ -508,13 +522,16 @@ public class WhatnotVenicePushJob {
   static class JobArgs {
     private static final String USAGE = "Usage: --controllerUrl <url> --storeName <store> --sfTable <table> "
         + "--keyField <field> --valueFields <f1,f2,...> "
-        + "[--clusterName <cluster>] [--valueSchema <json>] [--s3BasePath <s3://bucket/>] [--limit <n>] "
+        + "[--clusterName <cluster>] [--valueSchema <json>] [--sfDatabase <db>] [--sfSchema <schema>] "
+        + "[--s3BasePath <s3://bucket/>] [--limit <n>] "
         + "[--allowDuplicateKey <true|false>] [--createStoreIfNotExists <true|false>]";
 
     final String controllerUrl;
     final String clusterName;
     final String storeName;
     final String valueSchema; // null = use default simple schema
+    final String sfDatabase;
+    final String sfSchema;
     final String sfTable;
     final String keyField;
     final String valueFields;
@@ -528,6 +545,8 @@ public class WhatnotVenicePushJob {
         String clusterName,
         String storeName,
         String valueSchema,
+        String sfDatabase,
+        String sfSchema,
         String sfTable,
         String keyField,
         String valueFields,
@@ -543,6 +562,8 @@ public class WhatnotVenicePushJob {
       this.clusterName = clusterName;
       this.storeName = storeName;
       this.valueSchema = valueSchema;
+      this.sfDatabase = sfDatabase;
+      this.sfSchema = sfSchema;
       this.sfTable = sfTable;
       this.keyField = keyField;
       this.valueFields = valueFields;
