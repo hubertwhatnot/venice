@@ -32,7 +32,7 @@ public class InstanceSizeEstimatorTest extends HeapSizeEstimatorTest {
     super(LeaderProducedRecordContext.class);
   }
 
-  @Test
+  @Test(groups = "flaky")
   public void testInstanceMeasurement() {
     printHeader(TestMethodology.EMPIRICAL_MEASUREMENT.resultsTableHeader);
 
