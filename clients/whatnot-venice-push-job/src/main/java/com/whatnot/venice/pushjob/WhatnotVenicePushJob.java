@@ -80,7 +80,7 @@ import org.apache.spark.sql.types.StructType;
  *     whatnot-venice-push-job-all.jar \
  *     --controllerUrl http://controller-lb:5555 \
  *     --storeName my-store \
- *     --sfTable my_snowflake_table \
+ *     --sfTable DBT.PRODUCTS.my_snowflake_table \
  *     --keyField key \
  *     --valueFields col1,col2,col3
  * </pre>
@@ -91,7 +91,7 @@ import org.apache.spark.sql.types.StructType;
  *     whatnot-venice-push-job-all.jar \
  *     --controllerUrl http://controller-lb:5555 \
  *     --storeName my-store \
- *     --sfTable my_snowflake_table \
+ *     --sfTable DBT.PRODUCTS.my_snowflake_table \
  *     --keyField key \
  *     --valueFields col1,col2,col3 \
  *     --valueSchema '{"type":"record","name":"MyStore","namespace":"com.whatnot.venice","fields":[...]}'
@@ -144,8 +144,6 @@ public class WhatnotVenicePushJob {
   private static final String SF_URL = "whatnot-prod.snowflakecomputing.com";
   private static final String SF_USER = "VENICE_USER";
   private static final String SF_WAREHOUSE = "VENICE_WH";
-  private static final String DEFAULT_SF_DATABASE = "DBT";
-  private static final String DEFAULT_SF_SCHEMA = "PRODUCTS";
   private static final String SF_ROLE = "VENICE_ROLE";
 
   public static void main(String[] args) {
@@ -448,14 +446,28 @@ public class WhatnotVenicePushJob {
     for (int i = 0; i < args.length - 1; i += 2) {
       argMap.put(args[i], args[i + 1]);
     }
+    String sfTableFqn = argMap.get("--sfTable");
+    String sfDatabase = null;
+    String sfSchema = null;
+    String sfTable = null;
+    if (sfTableFqn != null) {
+      String[] parts = sfTableFqn.split("\\.");
+      if (parts.length != 3) {
+        throw new IllegalArgumentException(
+            "--sfTable must be fully qualified as <database>.<schema>.<table>, got: " + sfTableFqn);
+      }
+      sfDatabase = parts[0];
+      sfSchema = parts[1];
+      sfTable = parts[2];
+    }
     return new JobArgs(
         argMap.get("--controllerUrl"),
         argMap.getOrDefault("--clusterName", DEFAULT_CLUSTER_NAME),
         argMap.get("--storeName"),
         argMap.getOrDefault("--valueSchema", null),
-        argMap.getOrDefault("--sfDatabase", DEFAULT_SF_DATABASE),
-        argMap.getOrDefault("--sfSchema", DEFAULT_SF_SCHEMA),
-        argMap.get("--sfTable"),
+        sfDatabase,
+        sfSchema,
+        sfTable,
         argMap.get("--keyField"),
         argMap.get("--valueFields"),
         argMap.get("--s3BasePath"),
@@ -520,10 +532,9 @@ public class WhatnotVenicePushJob {
   }
 
   static class JobArgs {
-    private static final String USAGE = "Usage: --controllerUrl <url> --storeName <store> --sfTable <table> "
-        + "--keyField <field> --valueFields <f1,f2,...> "
-        + "[--clusterName <cluster>] [--valueSchema <json>] [--sfDatabase <db>] [--sfSchema <schema>] "
-        + "[--s3BasePath <s3://bucket/>] [--limit <n>] "
+    private static final String USAGE = "Usage: --controllerUrl <url> --storeName <store> "
+        + "--sfTable <database>.<schema>.<table> " + "--keyField <field> --valueFields <f1,f2,...> "
+        + "[--clusterName <cluster>] [--valueSchema <json>] " + "[--s3BasePath <s3://bucket/>] [--limit <n>] "
         + "[--allowDuplicateKey <true|false>] [--createStoreIfNotExists <true|false>]";
 
     final String controllerUrl;
