@@ -22,8 +22,12 @@ import com.amazonaws.services.secretsmanager.model.SecretListEntry;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.linkedin.avroutil1.compatibility.AvroCompatibilityHelper;
+import com.linkedin.venice.compression.CompressionStrategy;
 import com.linkedin.venice.controllerapi.ControllerClient;
+import com.linkedin.venice.controllerapi.ControllerResponse;
 import com.linkedin.venice.controllerapi.SchemaResponse;
+import com.linkedin.venice.controllerapi.StoreResponse;
+import com.linkedin.venice.controllerapi.UpdateStoreQueryParams;
 import com.linkedin.venice.hadoop.VenicePushJob;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -76,7 +80,7 @@ import org.apache.spark.sql.types.StructType;
  *     whatnot-venice-push-job-all.jar \
  *     --controllerUrl http://controller-lb:5555 \
  *     --storeName my-store \
- *     --sfTable my_snowflake_table \
+ *     --sfTable DBT.PRODUCTS.my_snowflake_table \
  *     --keyField key \
  *     --valueFields col1,col2,col3
  * </pre>
@@ -87,7 +91,7 @@ import org.apache.spark.sql.types.StructType;
  *     whatnot-venice-push-job-all.jar \
  *     --controllerUrl http://controller-lb:5555 \
  *     --storeName my-store \
- *     --sfTable my_snowflake_table \
+ *     --sfTable DBT.PRODUCTS.my_snowflake_table \
  *     --keyField key \
  *     --valueFields col1,col2,col3 \
  *     --valueSchema '{"type":"record","name":"MyStore","namespace":"com.whatnot.venice","fields":[...]}'
@@ -101,6 +105,18 @@ public class WhatnotVenicePushJob {
   private static final String SNOWFLAKE_SECRET_NAME = "snowflake/venice_vpj/private-key";
 
   private static final String DEFAULT_CLUSTER_NAME = "venice-cluster0";
+
+  /** Default key schema used when auto-creating a store (matches the {@code key::varchar} cast in the SELECT query). */
+  private static final String DEFAULT_KEY_SCHEMA = "\"string\"";
+
+  /** Owner registered on stores auto-created by this job. */
+  private static final String STORE_OWNER = "data-infrastructure";
+
+  /** Default compression strategy applied to stores auto-created by this job. */
+  private static final CompressionStrategy DEFAULT_COMPRESSION_STRATEGY = CompressionStrategy.GZIP;
+
+  /** Default batch-get key limit applied to stores auto-created by this job (router default is 500). */
+  private static final int DEFAULT_BATCH_GET_LIMIT = 10_000;
 
   /** Reserved field name for the simple (JSON blob) schema mode. */
   static final String SIMPLE_VALUE_FIELD = "laser_simple_value";
@@ -128,8 +144,6 @@ public class WhatnotVenicePushJob {
   private static final String SF_URL = "whatnot-prod.snowflakecomputing.com";
   private static final String SF_USER = "VENICE_USER";
   private static final String SF_WAREHOUSE = "VENICE_WH";
-  private static final String SF_DATABASE = "DBT";
-  private static final String SF_SCHEMA = "PRODUCTS";
   private static final String SF_ROLE = "VENICE_ROLE";
 
   public static void main(String[] args) {
@@ -156,6 +170,8 @@ public class WhatnotVenicePushJob {
       LOGGER.info("No --valueSchema provided, using default simple schema");
     }
 
+    ensureStoreExists(jobArgs, valueSchemaStr);
+
     // Fetch key schema from Venice controller
     LOGGER.info("Fetching key schema from Venice controller...");
     SchemaInfo schemaInfo = fetchKeySchema(jobArgs);
@@ -178,7 +194,13 @@ public class WhatnotVenicePushJob {
     // Read from Snowflake via Spark connector
     SparkSession spark = SparkSession.builder().appName("Whatnot Venice Push Job").getOrCreate();
 
-    String selectQuery = buildSelectQuery(jobArgs.sfTable, jobArgs.keyField, valueFields, jobArgs.limit);
+    String selectQuery = buildSelectQuery(
+        jobArgs.sfDatabase,
+        jobArgs.sfSchema,
+        jobArgs.sfTable,
+        jobArgs.keyField,
+        valueFields,
+        jobArgs.limit);
     LOGGER.info("Snowflake query:\n{}", selectQuery);
 
     Map<String, String> sfOptions = new HashMap<>();
@@ -186,8 +208,8 @@ public class WhatnotVenicePushJob {
     sfOptions.put("sfUser", SF_USER);
     sfOptions.put("pem_private_key", pemKey);
     sfOptions.put("sfWarehouse", SF_WAREHOUSE);
-    sfOptions.put("sfDatabase", SF_DATABASE);
-    sfOptions.put("sfSchema", SF_SCHEMA);
+    sfOptions.put("sfDatabase", jobArgs.sfDatabase);
+    sfOptions.put("sfSchema", jobArgs.sfSchema);
     sfOptions.put("sfRole", SF_ROLE);
     sfOptions.put("JSON_INDENT", "0");
 
@@ -201,8 +223,8 @@ public class WhatnotVenicePushJob {
     // We query INFORMATION_SCHEMA.COLUMNS to identify them, then splice their values in as-is
     // instead of passing them through to_json (which would quote-escape the JSON string, producing \n for newlines).
     String colList = valueFields.stream().map(f -> "'" + f.toUpperCase() + "'").collect(Collectors.joining(","));
-    String typeQuery = "SELECT COLUMN_NAME, DATA_TYPE FROM " + SF_DATABASE + ".INFORMATION_SCHEMA.COLUMNS"
-        + " WHERE TABLE_SCHEMA = '" + SF_SCHEMA + "' AND TABLE_NAME = '" + jobArgs.sfTable.toUpperCase() + "'"
+    String typeQuery = "SELECT COLUMN_NAME, DATA_TYPE FROM " + jobArgs.sfDatabase + ".INFORMATION_SCHEMA.COLUMNS"
+        + " WHERE TABLE_SCHEMA = '" + jobArgs.sfSchema + "' AND TABLE_NAME = '" + jobArgs.sfTable.toUpperCase() + "'"
         + " AND COLUMN_NAME IN (" + colList + ")" + " AND DATA_TYPE IN ('VARIANT', 'ARRAY', 'OBJECT')";
     LOGGER.info("Querying SF column types:\n{}", typeQuery);
 
@@ -297,17 +319,59 @@ public class WhatnotVenicePushJob {
    * No JSON assembly in Snowflake -- just columnar data transfer.
    * JSON assembly happens in Spark via to_json(struct(...)).
    */
-  static String buildSelectQuery(String sfTable, String keyField, List<String> valueFields, int limit) {
+  static String buildSelectQuery(
+      String sfDatabase,
+      String sfSchema,
+      String sfTable,
+      String keyField,
+      List<String> valueFields,
+      int limit) {
     StringBuilder sb = new StringBuilder();
     sb.append("SELECT ").append(keyField).append("::varchar AS KEY");
     for (String field: valueFields) {
       sb.append(", ").append(field);
     }
-    sb.append("\nFROM ").append(SF_DATABASE).append(".").append(SF_SCHEMA).append(".").append(sfTable);
+    sb.append("\nFROM ").append(sfDatabase).append(".").append(sfSchema).append(".").append(sfTable);
     if (limit > 0) {
       sb.append("\nLIMIT ").append(limit);
     }
     return sb.toString();
+  }
+
+  /**
+   * Verifies the store exists. If it doesn't and {@code --createStoreIfNotExists} is set, creates it
+   * with a default {@code "string"} key schema, the resolved value schema, and Whatnot defaults
+   * for compression strategy and batch-get limit. Otherwise lets the subsequent key-schema fetch
+   * surface the error.
+   */
+  private static void ensureStoreExists(JobArgs jobArgs, String valueSchemaStr) {
+    try (ControllerClient client = new ControllerClient(jobArgs.clusterName, jobArgs.controllerUrl)) {
+      StoreResponse storeResp = client.getStore(jobArgs.storeName);
+      if (!storeResp.isError()) {
+        LOGGER.info("Store '{}' exists; proceeding with push", jobArgs.storeName);
+        return;
+      }
+      if (!jobArgs.createStoreIfNotExists) {
+        LOGGER.info("Store '{}' not found (controller said: {})", jobArgs.storeName, storeResp.getError());
+        return;
+      }
+      UpdateStoreQueryParams params = new UpdateStoreQueryParams().setCompressionStrategy(DEFAULT_COMPRESSION_STRATEGY)
+          .setBatchGetLimit(DEFAULT_BATCH_GET_LIMIT);
+      LOGGER.info(
+          "Store '{}' not found; creating with owner='{}', keySchema={}, valueSchema={}, compression={}, batchGetLimit={}",
+          jobArgs.storeName,
+          STORE_OWNER,
+          DEFAULT_KEY_SCHEMA,
+          valueSchemaStr,
+          DEFAULT_COMPRESSION_STRATEGY,
+          DEFAULT_BATCH_GET_LIMIT);
+      ControllerResponse createResp = client
+          .createNewStoreWithParameters(jobArgs.storeName, STORE_OWNER, DEFAULT_KEY_SCHEMA, valueSchemaStr, params);
+      if (createResp.isError()) {
+        throw new RuntimeException("Failed to create store '" + jobArgs.storeName + "': " + createResp.getError());
+      }
+      LOGGER.info("Store '{}' created", jobArgs.storeName);
+    }
   }
 
   /**
@@ -382,17 +446,34 @@ public class WhatnotVenicePushJob {
     for (int i = 0; i < args.length - 1; i += 2) {
       argMap.put(args[i], args[i + 1]);
     }
+    String sfTableFqn = argMap.get("--sfTable");
+    String sfDatabase = null;
+    String sfSchema = null;
+    String sfTable = null;
+    if (sfTableFqn != null) {
+      String[] parts = sfTableFqn.split("\\.");
+      if (parts.length != 3) {
+        throw new IllegalArgumentException(
+            "--sfTable must be fully qualified as <database>.<schema>.<table>, got: " + sfTableFqn);
+      }
+      sfDatabase = parts[0];
+      sfSchema = parts[1];
+      sfTable = parts[2];
+    }
     return new JobArgs(
         argMap.get("--controllerUrl"),
         argMap.getOrDefault("--clusterName", DEFAULT_CLUSTER_NAME),
         argMap.get("--storeName"),
         argMap.getOrDefault("--valueSchema", null),
-        argMap.get("--sfTable"),
+        sfDatabase,
+        sfSchema,
+        sfTable,
         argMap.get("--keyField"),
         argMap.get("--valueFields"),
         argMap.get("--s3BasePath"),
         Integer.parseInt(argMap.getOrDefault("--limit", "-1")),
-        Boolean.parseBoolean(argMap.getOrDefault("--allowDuplicateKey", "false")));
+        Boolean.parseBoolean(argMap.getOrDefault("--allowDuplicateKey", "false")),
+        Boolean.parseBoolean(argMap.getOrDefault("--createStoreIfNotExists", "false")));
   }
 
   private static String getSecret(String secretName) {
@@ -451,33 +532,39 @@ public class WhatnotVenicePushJob {
   }
 
   static class JobArgs {
-    private static final String USAGE = "Usage: --controllerUrl <url> --storeName <store> --sfTable <table> "
-        + "--keyField <field> --valueFields <f1,f2,...> "
-        + "[--clusterName <cluster>] [--valueSchema <json>] [--s3BasePath <s3://bucket/>] [--limit <n>] "
-        + "[--allowDuplicateKey <true|false>]";
+    private static final String USAGE = "Usage: --controllerUrl <url> --storeName <store> "
+        + "--sfTable <database>.<schema>.<table> " + "--keyField <field> --valueFields <f1,f2,...> "
+        + "[--clusterName <cluster>] [--valueSchema <json>] " + "[--s3BasePath <s3://bucket/>] [--limit <n>] "
+        + "[--allowDuplicateKey <true|false>] [--createStoreIfNotExists <true|false>]";
 
     final String controllerUrl;
     final String clusterName;
     final String storeName;
     final String valueSchema; // null = use default simple schema
+    final String sfDatabase;
+    final String sfSchema;
     final String sfTable;
     final String keyField;
     final String valueFields;
     final String s3BasePath;
     final int limit; // -1 = no limit
     final boolean allowDuplicateKey;
+    final boolean createStoreIfNotExists;
 
     JobArgs(
         String controllerUrl,
         String clusterName,
         String storeName,
         String valueSchema,
+        String sfDatabase,
+        String sfSchema,
         String sfTable,
         String keyField,
         String valueFields,
         String s3BasePath,
         int limit,
-        boolean allowDuplicateKey) {
+        boolean allowDuplicateKey,
+        boolean createStoreIfNotExists) {
       if (controllerUrl == null || storeName == null || sfTable == null || keyField == null || valueFields == null
           || s3BasePath == null) {
         throw new IllegalArgumentException("Missing required arguments. " + USAGE);
@@ -486,12 +573,15 @@ public class WhatnotVenicePushJob {
       this.clusterName = clusterName;
       this.storeName = storeName;
       this.valueSchema = valueSchema;
+      this.sfDatabase = sfDatabase;
+      this.sfSchema = sfSchema;
       this.sfTable = sfTable;
       this.keyField = keyField;
       this.valueFields = valueFields;
       this.s3BasePath = s3BasePath.endsWith("/") ? s3BasePath : s3BasePath + "/";
       this.limit = limit;
       this.allowDuplicateKey = allowDuplicateKey;
+      this.createStoreIfNotExists = createStoreIfNotExists;
     }
   }
 
