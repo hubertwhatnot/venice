@@ -275,10 +275,6 @@ public class WhatnotVenicePushJob {
 
     Column jsonValue = concat(lit("{"), concat_ws(",", jsonParts.toArray(new Column[0])), lit("}"));
 
-    // Bind KEY as a typed column rather than splicing it into a JSON template and re-parsing.
-    // The previous string-concat approach didn't escape embedded quotes/backslashes/newlines, so
-    // any key containing them produced malformed JSON, from_json returned an all-null row, and the
-    // Avro write failed on the non-nullable `key` field.
     Dataset<Row> df;
     if (simpleMode) {
       // Value side: a record with a single laser_simple_value field holding the JSON string verbatim.
