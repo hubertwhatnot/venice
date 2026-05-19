@@ -275,26 +275,28 @@ public class WhatnotVenicePushJob {
 
     Column jsonValue = concat(lit("{"), concat_ws(",", jsonParts.toArray(new Column[0])), lit("}"));
 
+    // Drop rows with a null key. Avro writes the non-nullable `key` field would fail and abort the
+    // whole stage; one bad row should not sink the push. We don't count here to avoid an extra scan.
+    Dataset<Row> keyedDf = rawDf.filter(col("KEY").isNotNull());
+
+    // Bind KEY as a typed column rather than splicing it into a JSON template and re-parsing.
+    // The previous string-concat approach didn't escape embedded quotes/backslashes/newlines, so
+    // any key containing them produced malformed JSON, from_json returned an all-null row, and the
+    // Avro write failed on the non-nullable `key` field.
     Dataset<Row> df;
     if (simpleMode) {
-      // Simple mode: wrap the JSON value into a record with laser_simple_value field
-      // Combined schema: {key: string, value: {laser_simple_value: string}}
-      Column wrappedJson = concat(
-          lit("{\"key\":\""),
-          col("KEY"),
-          lit("\",\"value\":{\"" + SIMPLE_VALUE_FIELD + "\":"),
-          jsonValue,
-          lit("}}"));
-      StructType sparkSchema = (StructType) SchemaConverters.toSqlType(combinedSchema).dataType();
-      LOGGER.info("Spark schema (simple mode):\n{}", sparkSchema.treeString());
-      df = rawDf.select(from_json(wrappedJson, sparkSchema).alias("parsed")).select("parsed.*");
+      // Value side: a record with a single laser_simple_value field holding the JSON string verbatim.
+      df = keyedDf
+          .select(
+              struct(col("KEY").alias("key"), struct(jsonValue.alias(SIMPLE_VALUE_FIELD)).alias("value")).alias("row"))
+          .select("row.*");
     } else {
-      // Complex mode: map Snowflake columns directly to typed Avro record fields
-      // Combined schema: {key: string, value: {country: string, embeddings: array<double>, ...}}
-      Column wrappedJson = concat(lit("{\"key\":\""), col("KEY"), lit("\",\"value\":"), jsonValue, lit("}"));
-      StructType sparkSchema = (StructType) SchemaConverters.toSqlType(combinedSchema).dataType();
-      LOGGER.info("Spark schema (complex mode):\n{}", sparkSchema.treeString());
-      df = rawDf.select(from_json(wrappedJson, sparkSchema).alias("parsed")).select("parsed.*");
+      // Value side: parse the assembled JSON into a typed struct matching the value schema.
+      StructType valueSparkSchema = (StructType) SchemaConverters.toSqlType(valueSchema).dataType();
+      LOGGER.info("Spark value schema (complex mode):\n{}", valueSparkSchema.treeString());
+      df = keyedDf
+          .select(struct(col("KEY").alias("key"), from_json(jsonValue, valueSparkSchema).alias("value")).alias("row"))
+          .select("row.*");
     }
 
     // Write Avro files to S3
