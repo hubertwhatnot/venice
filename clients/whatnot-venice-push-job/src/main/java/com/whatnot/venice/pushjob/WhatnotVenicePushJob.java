@@ -275,10 +275,6 @@ public class WhatnotVenicePushJob {
 
     Column jsonValue = concat(lit("{"), concat_ws(",", jsonParts.toArray(new Column[0])), lit("}"));
 
-    // Drop rows with a null key. Avro writes the non-nullable `key` field would fail and abort the
-    // whole stage; one bad row should not sink the push. We don't count here to avoid an extra scan.
-    Dataset<Row> keyedDf = rawDf.filter(col("KEY").isNotNull());
-
     // Bind KEY as a typed column rather than splicing it into a JSON template and re-parsing.
     // The previous string-concat approach didn't escape embedded quotes/backslashes/newlines, so
     // any key containing them produced malformed JSON, from_json returned an all-null row, and the
@@ -286,7 +282,7 @@ public class WhatnotVenicePushJob {
     Dataset<Row> df;
     if (simpleMode) {
       // Value side: a record with a single laser_simple_value field holding the JSON string verbatim.
-      df = keyedDf
+      df = rawDf
           .select(
               struct(col("KEY").alias("key"), struct(jsonValue.alias(SIMPLE_VALUE_FIELD)).alias("value")).alias("row"))
           .select("row.*");
@@ -294,7 +290,7 @@ public class WhatnotVenicePushJob {
       // Value side: parse the assembled JSON into a typed struct matching the value schema.
       StructType valueSparkSchema = (StructType) SchemaConverters.toSqlType(valueSchema).dataType();
       LOGGER.info("Spark value schema (complex mode):\n{}", valueSparkSchema.treeString());
-      df = keyedDf
+      df = rawDf
           .select(struct(col("KEY").alias("key"), from_json(jsonValue, valueSparkSchema).alias("value")).alias("row"))
           .select("row.*");
     }
