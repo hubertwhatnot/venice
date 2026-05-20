@@ -471,8 +471,6 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
 
   private final long backupVersionDefaultRetentionMs;
 
-  private final int defaultMaxRecordSizeBytes;
-
   private final DataRecoveryManager dataRecoveryManager;
   private CompactionManager compactionManager;
   private final ParticipantStoreClientsManager participantStoreClientsManager;
@@ -554,7 +552,6 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     this.fatalDataValidationFailureRetentionMs = multiClusterConfigs.getFatalDataValidationFailureRetentionMs();
     this.deprecatedJobTopicMaxRetentionMs = multiClusterConfigs.getDeprecatedJobTopicMaxRetentionMs();
     this.backupVersionDefaultRetentionMs = multiClusterConfigs.getBackupVersionDefaultRetentionMs();
-    this.defaultMaxRecordSizeBytes = multiClusterConfigs.getDefaultMaxRecordSizeBytes();
     this.minNumberOfStoreVersionsToPreserve = multiClusterConfigs.getMinNumberOfStoreVersionsToPreserve();
     this.authorizerService = authorizerService;
     this.d2Client = d2Client;
@@ -1372,6 +1369,25 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
             .stream()
             .map(pubSubTopicRepository::getTopic)
             .collect(Collectors.toList());
+        // Offboard ETL for store versions if ETL is enabled with EXTERNAL_WITH_VENICE_TRIGGER strategy
+        ETLStoreConfig currentETLStoreConfig = store.getEtlStoreConfig();
+        boolean isSourceCluster = !store.isMigrating();
+        if (!isSourceCluster) {
+          isSourceCluster = resources.isSourceCluster(clusterName, storeName);
+        }
+        if (externalETLService.isPresent() && !isParent() && isSourceCluster && currentETLStoreConfig != null
+            && (currentETLStoreConfig.isRegularVersionETLEnabled() || currentETLStoreConfig.isFutureVersionETLEnabled())
+            && currentETLStoreConfig.getETLStrategy() == VeniceETLStrategy.EXTERNAL_WITH_VENICE_TRIGGER) {
+          try {
+            offboardETLForExistingStoreVersion(new ReadOnlyStore(store));
+          } catch (Exception e) {
+            LOGGER.warn(
+                "Failed to offboard ETL for store: {} in cluster: {}, will proceed with store deletion",
+                storeName,
+                clusterName,
+                e);
+          }
+        }
         // Delete All versions and push statues
         deleteAllVersionsInStore(clusterName, storeName);
         resources.getPushMonitor().cleanupStoreStatus(storeName);
@@ -3007,6 +3023,8 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
           .getTopic(Version.composeStreamReprocessingTopic(version.getStoreName(), version.getNumber()));
       topicNamesToCreate.add(streamReprocessingTopic);
     }
+    boolean useAltBackend =
+        clusterConfig.shouldUseAlternativePubSubBackend(version.getStoreName(), false, version.isHybrid());
     topicNamesToCreate.forEach(
         topicNameToCreate -> topicManager.createTopic(
             topicNameToCreate,
@@ -3015,7 +3033,8 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
             true,
             false,
             clusterConfig.getMinInSyncReplicas(),
-            useFastKafkaOperationTimeout));
+            useFastKafkaOperationTimeout,
+            useAltBackend));
   }
 
   private Pair<Boolean, Version> addVersion(
@@ -3182,6 +3201,14 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
           }
           if (systemStoreType != null && systemStoreType.equals(VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE)) {
             setUpDaVinciPushStatusStore(clusterName, systemStoreType.extractRegularStoreName(storeName));
+          }
+
+          if (systemStoreType != null && (versionSwapDeferred && StringUtils.isNotEmpty(targetedRegions))) {
+            LOGGER.warn(
+                "Target region push with deferred swap is not supported for system store {}. Ignoring versionSwapDeferred and targetedRegions configs.",
+                storeName);
+            versionSwapDeferred = false;
+            targetedRegions = null;
           }
 
           Store store = repository.getStore(storeName);
@@ -3622,7 +3649,9 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
           false,
           // Note: do not enable RT compaction! Might make jobs in Online/Offline model stuck
           clusterConfig.getMinInSyncReplicasRealTimeTopics(),
-          false);
+          false,
+          clusterConfig.shouldUseAlternativePubSubBackend(store.getName(), true, store.isHybrid()),
+          clusterConfig.getUncleanLeaderElectionEnableRealTimeTopics());
     }
     LOGGER.info(
         "Completed setup for real-time topic: {} for store: {} with reference hybrid version: {} and partition count: {}",
@@ -5911,8 +5940,6 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     Optional<Boolean> ttlRepushEnabled = params.isTTLRepushEnabled();
     Optional<Boolean> enumSchemaEvolutionAllowed = params.isEnumSchemaEvolutionAllowed();
     Optional<List<LifecycleHooksRecord>> storeLifecycleHooks = params.getStoreLifecycleHooks();
-    Optional<Boolean> keyUrnCompressionEnabled = params.getKeyUrnCompressionEnabled();
-    Optional<List<String>> keyUrnFields = params.getKeyUrnFields();
     Optional<Boolean> flinkVeniceViewsEnabled = params.getFlinkVeniceViewsEnabled();
     Optional<Integer> previousCurrentVersion = params.getPreviousCurrentVersion();
 
@@ -6144,34 +6171,43 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
           store.setEtlStoreConfig(etlStoreConfig);
           return store;
         });
-        if (externalETLService.isPresent() && !isParent() && etlStrategy.isPresent()
-            && etlStrategy.get() == VeniceETLStrategy.EXTERNAL_WITH_VENICE_TRIGGER) {
-          ETLStoreConfig oldETLStoreConfig = originalStore.getEtlStoreConfig();
-          boolean firstTimeEnablingETLWithVeniceTrigger = oldETLStoreConfig == null
-              || oldETLStoreConfig.getETLStrategy() != VeniceETLStrategy.EXTERNAL_WITH_VENICE_TRIGGER;
+        if (externalETLService.isPresent() && !isParent()) {
           boolean isSourceCluster = !originalStore.isMigrating();
           if (!isSourceCluster) {
             isSourceCluster = getHelixVeniceClusterResources(clusterName).isSourceCluster(clusterName, storeName);
           }
-          if (firstTimeEnablingETLWithVeniceTrigger && isSourceCluster) {
-            // This is first time setting ETL strategy to EXTERNAL_WITH_VENICE_TRIGGER, so trigger ETL for all relevant
-            // store versions (current and future).
-            onboardETLForExistingStoreVersion(new ReadOnlyStore(originalStore));
-          }
-        }
-        if (externalETLService.isPresent() && !isParent() && etlStrategy.isPresent()
-            && etlStrategy.get() == VeniceETLStrategy.EXTERNAL_SERVICE) {
           ETLStoreConfig oldETLStoreConfig = originalStore.getEtlStoreConfig();
-          boolean firstTimeDisablingETLWithVeniceTrigger = oldETLStoreConfig != null
-              && oldETLStoreConfig.getETLStrategy() == VeniceETLStrategy.EXTERNAL_WITH_VENICE_TRIGGER;
-          boolean isSourceCluster = !originalStore.isMigrating();
-          if (!isSourceCluster) {
-            isSourceCluster = getHelixVeniceClusterResources(clusterName).isSourceCluster(clusterName, storeName);
+          if (etlStrategy.isPresent() && etlStrategy.get() == VeniceETLStrategy.EXTERNAL_WITH_VENICE_TRIGGER) {
+            boolean firstTimeEnablingETLWithVeniceTrigger = oldETLStoreConfig == null
+                || oldETLStoreConfig.getETLStrategy() != VeniceETLStrategy.EXTERNAL_WITH_VENICE_TRIGGER;
+            if (firstTimeEnablingETLWithVeniceTrigger && isSourceCluster) {
+              // This is first time setting ETL strategy to EXTERNAL_WITH_VENICE_TRIGGER, so trigger ETL for all
+              // relevant
+              // store versions (current and future).
+              onboardETLForExistingStoreVersion(new ReadOnlyStore(originalStore));
+            }
           }
-          if (firstTimeDisablingETLWithVeniceTrigger && isSourceCluster) {
-            // This is first time changing ETL strategy from EXTERNAL_WITH_VENICE_TRIGGER to EXTERNAL_SERVICE,
-            // so offboard ETL for all relevant store versions (current and future).
-            offboardETLForExistingStoreVersion(new ReadOnlyStore(originalStore));
+          if (isSourceCluster) {
+            boolean oldStrategyIsVeniceTrigger = oldETLStoreConfig != null
+                && oldETLStoreConfig.getETLStrategy() == VeniceETLStrategy.EXTERNAL_WITH_VENICE_TRIGGER;
+            boolean oldETLEnabled = oldETLStoreConfig != null
+                && (oldETLStoreConfig.isRegularVersionETLEnabled() || oldETLStoreConfig.isFutureVersionETLEnabled());
+            boolean newStrategyIsVeniceTrigger =
+                etlStoreConfig.getETLStrategy() == VeniceETLStrategy.EXTERNAL_WITH_VENICE_TRIGGER;
+            boolean newETLDisabled =
+                !etlStoreConfig.isRegularVersionETLEnabled() && !etlStoreConfig.isFutureVersionETLEnabled();
+            // Offboard when old strategy was EXTERNAL_WITH_VENICE_TRIGGER, and either:
+            // 1. The strategy is changing away from EXTERNAL_WITH_VENICE_TRIGGER, or
+            // 2. ETL is being disabled (both flags set to false) while strategy remains EXTERNAL_WITH_VENICE_TRIGGER
+            boolean shouldOffboard =
+                oldStrategyIsVeniceTrigger && (!newStrategyIsVeniceTrigger || (newETLDisabled && oldETLEnabled));
+            if (shouldOffboard) {
+              try {
+                offboardETLForExistingStoreVersion(new ReadOnlyStore(originalStore));
+              } catch (Exception e) {
+                LOGGER.warn("Failed to offboard ETL for store: {} in cluster: {}, skipping", storeName, clusterName, e);
+              }
+            }
           }
         }
       }
@@ -6303,16 +6339,6 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
 
       enumSchemaEvolutionAllowed.ifPresent(aBool -> storeMetadataUpdate(clusterName, storeName, (store, resources) -> {
         store.setEnumSchemaEvolutionAllowed(aBool);
-        return store;
-      }));
-
-      keyUrnCompressionEnabled.ifPresent(aBool -> storeMetadataUpdate(clusterName, storeName, (store, resources) -> {
-        store.setKeyUrnCompressionEnabled(aBool);
-        return store;
-      }));
-
-      keyUrnFields.ifPresent(fields -> storeMetadataUpdate(clusterName, storeName, (store, resources) -> {
-        store.setKeyUrnFields(fields);
         return store;
       }));
 
@@ -8807,7 +8833,8 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
   @Override
   public void close() {
     long closeStartTime = System.currentTimeMillis();
-    ExecutorService ex = Executors.newSingleThreadExecutor(new DaemonThreadFactory("HelixManagerDisconnect"));
+    ExecutorService ex = Executors.newSingleThreadExecutor(
+        new DaemonThreadFactory("HelixManagerDisconnect", multiClusterConfigs.getLogContext()));
     try {
       // This disconnect sometimes hangs... hence why we treat it this way...
       Future helixManagerDisconnectFuture = ex.submit(this.helixManager::disconnect);
@@ -9595,10 +9622,10 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     return backupVersionDefaultRetentionMs;
   }
 
-  /** @see Admin#getDefaultMaxRecordSizeBytes() */
+  /** @see Admin#getDefaultMaxRecordSizeBytes(String) */
   @Override
-  public int getDefaultMaxRecordSizeBytes() {
-    return defaultMaxRecordSizeBytes;
+  public int getDefaultMaxRecordSizeBytes(String clusterName) {
+    return multiClusterConfigs.getDefaultMaxRecordSizeBytes(clusterName);
   }
 
   private Pair<NodeReplicasReadinessState, List<Replica>> areAllCurrentVersionReplicasReady(

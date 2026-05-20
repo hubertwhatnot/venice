@@ -270,6 +270,10 @@ public interface PubSubConsumerAdapter extends AutoCloseable, Closeable {
 
   /**
    * Compares two PubSub positions within the specified topic partition.
+   * <p>
+   * Implementations must resolve symbolic positions such as {@link PubSubSymbolicPosition#EARLIEST}
+   * and {@link PubSubSymbolicPosition#LATEST} to concrete positions, consistent with
+   * {@link #positionDifference}.
    *
    * @param partition The topic partition where the comparison is being performed.
    * @param position1 The first PubSub position.
@@ -302,6 +306,18 @@ public interface PubSubConsumerAdapter extends AutoCloseable, Closeable {
    * @throws IllegalArgumentException if either position is {@code null}, or if symbolic positions cannot be resolved.
    */
   long positionDifference(PubSubTopicPartition partition, PubSubPosition position1, PubSubPosition position2);
+
+  /**
+   * Advances a position by {@code n} records within the given topic-partition.
+   *
+   * @param pubSubTopicPartition the topic-partition
+   * @param startInclusive the starting position (inclusive)
+   * @param n the number of records to advance; must be >= 0
+   * @return a new PubSubPosition representing the position n records after startInclusive
+   * @throws IllegalArgumentException if n is negative
+   * @throws NullPointerException if any argument is null
+   */
+  PubSubPosition advancePosition(PubSubTopicPartition pubSubTopicPartition, PubSubPosition startInclusive, long n);
 
   /**
    * Decodes the given type-encoded byte array into a {@link PubSubPosition} for the specified topic partition.

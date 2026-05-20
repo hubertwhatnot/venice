@@ -1,5 +1,6 @@
 package com.linkedin.venice.hadoop.task.datawriter;
 
+import static com.linkedin.venice.ConfigKeys.PUBSUB_BROKER_ADDRESS;
 import static com.linkedin.venice.ConfigKeys.PUSH_JOB_GUID_LEAST_SIGNIFICANT_BITS;
 import static com.linkedin.venice.ConfigKeys.PUSH_JOB_GUID_MOST_SIGNIFICANT_BITS;
 import static com.linkedin.venice.ConfigKeys.PUSH_JOB_VIEW_CONFIGS;
@@ -9,17 +10,24 @@ import static com.linkedin.venice.vpj.VenicePushJobConstants.COMPRESSION_STRATEG
 import static com.linkedin.venice.vpj.VenicePushJobConstants.DEFAULT_IS_DUPLICATED_KEY_ALLOWED;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.DERIVED_SCHEMA_ID_PROP;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.ENABLE_WRITE_COMPUTE;
-import static com.linkedin.venice.vpj.VenicePushJobConstants.KAFKA_INPUT_BROKER_URL;
+import static com.linkedin.venice.vpj.VenicePushJobConstants.INCREMENTAL_PUSH;
+import static com.linkedin.venice.vpj.VenicePushJobConstants.INCREMENTAL_PUSH_RATE_LIMITER_TYPE;
+import static com.linkedin.venice.vpj.VenicePushJobConstants.INCREMENTAL_PUSH_WRITE_QUOTA_RECORDS_PER_SECOND;
+import static com.linkedin.venice.vpj.VenicePushJobConstants.INCREMENTAL_PUSH_WRITE_QUOTA_TIME_WINDOW_MS;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.KAFKA_INPUT_SOURCE_COMPRESSION_STRATEGY;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.KAFKA_INPUT_TOPIC;
+import static com.linkedin.venice.vpj.VenicePushJobConstants.PUSH_TO_SEPARATE_REALTIME_TOPIC;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.RMD_SCHEMA_DIR;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.RMD_SCHEMA_ID_PROP;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.RMD_SCHEMA_PROP;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.STORAGE_QUOTA_PROP;
+import static com.linkedin.venice.vpj.VenicePushJobConstants.STORE_SEPARATE_REALTIME_TOPIC_ENABLED;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.TELEMETRY_MESSAGE_INTERVAL;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.TOPIC_PROP;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.VALUE_SCHEMA_DIR;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.VALUE_SCHEMA_ID_PROP;
+import static com.linkedin.venice.vpj.VenicePushJobConstants.VENICE_PUSH_DESTINATION_PUBSUB_BROKER;
+import static com.linkedin.venice.vpj.VenicePushJobConstants.VENICE_REPUSH_SOURCE_PUBSUB_BROKER;
 
 import com.linkedin.avroutil1.compatibility.AvroCompatibilityHelper;
 import com.linkedin.venice.ConfigKeys;
@@ -47,6 +55,10 @@ import com.linkedin.venice.pubsub.api.PubSubProducerCallback;
 import com.linkedin.venice.serialization.DefaultSerializer;
 import com.linkedin.venice.serializer.FastSerializerDeserializerFactory;
 import com.linkedin.venice.serializer.RecordDeserializer;
+import com.linkedin.venice.throttle.EventThrottler;
+import com.linkedin.venice.throttle.GuavaRateLimiter;
+import com.linkedin.venice.throttle.TokenBucket;
+import com.linkedin.venice.throttle.VeniceRateLimiter;
 import com.linkedin.venice.utils.ByteUtils;
 import com.linkedin.venice.utils.DictionaryUtils;
 import com.linkedin.venice.utils.PartitionUtils;
@@ -69,6 +81,7 @@ import com.linkedin.venice.writer.VeniceWriterOptions;
 import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.time.Clock;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.Map;
@@ -271,6 +284,15 @@ public abstract class AbstractPartitionWriter extends AbstractDataWriterTask imp
   private final Lazy<CompressorFactory> compressorFactory = Lazy.of(CompressorFactory::new);
   private Lazy<VeniceCompressor> compressor;
 
+  // Incremental push write quota throttlers
+  private boolean isIncrementalPush = false;
+  private VeniceRateLimiter recordsThrottler = null;
+  /**
+   * Accumulated throttle time across all calls. Only accessed from the single-threaded
+   * {@link #processValuesForKey} call path, so no synchronization is needed (class is @NotThreadsafe).
+   */
+  private long totalThrottleTimeMs = 0;
+
   /**
    * Compute engines will kill a task if it's inactive for a configured time. This time might be is too short for the
    * partition writers to retry sending messages and too short for Venice and Kafka team to mitigate write-path
@@ -470,10 +492,52 @@ public abstract class AbstractPartitionWriter extends AbstractDataWriterTask imp
     if (veniceWriter == null) {
       veniceWriter = createBasicVeniceWriter();
     }
+    // Apply throttling for incremental pushes if enabled
+    maybeThrottleIncrementalPush(dataWriterTaskTracker);
     writerConsumer.accept(veniceWriter);
     messageSent++;
     telemetry();
     dataWriterTaskTracker.trackRecordSentToPubSub();
+  }
+
+  /**
+   * Apply throttling for incremental pushes based on configured write quotas.
+   * This method will block if the write rate exceeds the configured quota.
+   */
+  private void maybeThrottleIncrementalPush(DataWriterTaskTracker dataWriterTaskTracker) {
+    if (recordsThrottler == null) {
+      return;
+    }
+
+    long startNanos = System.nanoTime();
+    recordsThrottler.acquirePermit(1);
+    long throttleTimeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+    if (throttleTimeMs <= 0) {
+      return;
+    }
+    totalThrottleTimeMs += throttleTimeMs;
+    dataWriterTaskTracker.trackIncrementalPushThrottledTime(throttleTimeMs);
+    if ((messageSent + 1) % telemetryMessageInterval == 0) {
+      LOGGER.info(
+          "Incremental push throttling active: throttled for {} ms on this message, total throttle time: {} ms",
+          throttleTimeMs,
+          totalThrottleTimeMs);
+    }
+  }
+
+  @VisibleForTesting
+  boolean isIncrementalPushThrottlingEnabled() {
+    return isIncrementalPush && recordsThrottler != null;
+  }
+
+  @VisibleForTesting
+  VeniceRateLimiter getRecordsThrottler() {
+    return recordsThrottler;
+  }
+
+  @VisibleForTesting
+  void invokeThrottleForTesting(DataWriterTaskTracker tracker) {
+    maybeThrottleIncrementalPush(tracker);
   }
 
   protected AbstractVeniceWriter<byte[], byte[], byte[]> createBasicVeniceWriter() {
@@ -690,7 +754,31 @@ public abstract class AbstractPartitionWriter extends AbstractDataWriterTask imp
 
   @Override
   protected void configureTask(VeniceProperties props) {
-    this.props = props;
+    /*
+     * Resolve PUBSUB_BROKER_ADDRESS from VENICE_PUSH_DESTINATION_PUBSUB_BROKER so that all downstream
+     * code (VeniceWriterFactory, DictionaryUtils, etc.) can find the broker address without relying
+     * on KAFKA_BOOTSTRAP_SERVERS in the global config. This is done once here rather than at each
+     * point of use.
+     *
+     * For regular HDFS-input pushes: VeniceWriterFactory uses this to produce to the destination broker.
+     * For KIF repush: the destination broker differs from the source broker (cross-fabric scenario),
+     * so this resolution ensures VeniceWriterFactory always targets the correct destination, not the
+     * input source broker. The compressor lazy also reads the ZSTD dictionary from the destination
+     * topic (TOPIC_PROP), which the VPJ driver populated before launching the compute job.
+     */
+    VeniceProperties resolvedProps;
+    if (props.containsKey(VENICE_PUSH_DESTINATION_PUBSUB_BROKER)) {
+      Properties enriched = props.toProperties();
+      enriched.setProperty(PUBSUB_BROKER_ADDRESS, props.getString(VENICE_PUSH_DESTINATION_PUBSUB_BROKER));
+      resolvedProps = new VeniceProperties(enriched);
+    } else if (props.containsKey(KAFKA_INPUT_TOPIC)) {
+      /* Repush requires an explicit destination broker to avoid writing to the source broker. */
+      throw new VeniceException(
+          VENICE_PUSH_DESTINATION_PUBSUB_BROKER + " is required for KIF repush but was not found in task properties");
+    } else {
+      resolvedProps = props;
+    }
+    this.props = resolvedProps;
     this.isDuplicateKeyAllowed = props.getBoolean(ALLOW_DUPLICATE_KEY, false);
     this.valueSchemaId = props.getInt(VALUE_SCHEMA_ID_PROP);
     this.derivedValueSchemaId = (props.containsKey(DERIVED_SCHEMA_ID_PROP)) ? props.getInt(DERIVED_SCHEMA_ID_PROP) : -1;
@@ -708,6 +796,7 @@ public abstract class AbstractPartitionWriter extends AbstractDataWriterTask imp
       this.rmdSchema = AvroCompatibilityHelper.parse(props.getString(RMD_SCHEMA_PROP));
     }
     initStorageQuotaFields(props);
+    initIncrementalPushThrottlers(props);
     /**
      * A dummy background task that reports progress every 5 minutes.
      */
@@ -739,11 +828,11 @@ public abstract class AbstractPartitionWriter extends AbstractDataWriterTask imp
       if (props.containsKey(KAFKA_INPUT_TOPIC)) {
         // Configure compressor using kafka input configs
         String sourceVersion = props.getString(KAFKA_INPUT_TOPIC);
-        String kafkaInputBrokerUrl = props.getString(KAFKA_INPUT_BROKER_URL);
+        String repushSourcePubsubBroker = props.getString(VENICE_REPUSH_SOURCE_PUBSUB_BROKER);
         CompressionStrategy strategy =
             CompressionStrategy.valueOf(props.getString(KAFKA_INPUT_SOURCE_COMPRESSION_STRATEGY));
         return KafkaInputUtils
-            .getCompressor(compressorFactory.get(), strategy, kafkaInputBrokerUrl, sourceVersion, props);
+            .getCompressor(compressorFactory.get(), strategy, repushSourcePubsubBroker, sourceVersion, props);
       } else {
         CompressionStrategy strategy = CompressionStrategy.valueOf(props.getString(COMPRESSION_STRATEGY));
         if (strategy == CompressionStrategy.ZSTD_WITH_DICT) {
@@ -769,6 +858,81 @@ public abstract class AbstractPartitionWriter extends AbstractDataWriterTask imp
     } else {
       exceedQuota = inputStorageQuotaTracker.exceedQuota(getTotalIncomingDataSizeInBytes());
     }
+  }
+
+  /**
+   * Initialize throttlers for incremental push write quota enforcement.
+   * Throttlers are only created if this is an incremental push writing to the regular RT topic
+   * (not a separate real-time topic) and write quota is enabled.
+   */
+  private void initIncrementalPushThrottlers(VeniceProperties props) {
+    this.isIncrementalPush = props.getBoolean(INCREMENTAL_PUSH, false);
+    if (!isIncrementalPush) {
+      return;
+    }
+
+    // Skip throttling for incremental pushes writing to a separate real-time topic.
+    // Both the push job config and the store config must be true for the push to actually use
+    // the separate RT topic (see CreateVersion.determineResponseTopic).
+    boolean pushToSeparateRealtimeTopic = props.getBoolean(PUSH_TO_SEPARATE_REALTIME_TOPIC, false);
+    boolean storeSeparateRealTimeTopicEnabled = props.getBoolean(STORE_SEPARATE_REALTIME_TOPIC_ENABLED, false);
+    if (pushToSeparateRealtimeTopic && storeSeparateRealTimeTopicEnabled) {
+      LOGGER.info("Incremental push write quota throttling is skipped for separate real-time topic pushes");
+      return;
+    }
+
+    long recordsPerSecond = props.getLong(INCREMENTAL_PUSH_WRITE_QUOTA_RECORDS_PER_SECOND, -1);
+    if (recordsPerSecond <= 0) {
+      return;
+    }
+
+    String storeName = Version.parseStoreFromKafkaTopicName(props.getString(TOPIC_PROP));
+    String rateLimiterTypeStr = props
+        .getString(INCREMENTAL_PUSH_RATE_LIMITER_TYPE, VeniceRateLimiter.RateLimiterType.GUAVA_RATE_LIMITER.name());
+    VeniceRateLimiter.RateLimiterType rateLimiterType;
+    try {
+      rateLimiterType = VeniceRateLimiter.RateLimiterType.valueOf(rateLimiterTypeStr);
+    } catch (IllegalArgumentException e) {
+      rateLimiterType = VeniceRateLimiter.RateLimiterType.GUAVA_RATE_LIMITER;
+      LOGGER.warn(
+          "Invalid incremental push rate limiter type '{}' for store {}, falling back to {}",
+          rateLimiterTypeStr,
+          storeName,
+          rateLimiterType);
+    }
+
+    switch (rateLimiterType) {
+      case EVENT_THROTTLER_WITH_SILENT_REJECTION:
+        this.recordsThrottler = new EventThrottler(
+            recordsPerSecond,
+            storeName + "_incremental_push_records_throttler",
+            true,
+            EventThrottler.REJECT_STRATEGY);
+        break;
+      case TOKEN_BUCKET_INCREMENTAL_REFILL:
+      case TOKEN_BUCKET_GREEDY_REFILL:
+        long timeWindowMs = props.getLong(INCREMENTAL_PUSH_WRITE_QUOTA_TIME_WINDOW_MS, 1000);
+        if (timeWindowMs <= 0) {
+          LOGGER.warn(
+              "Invalid incremental push time window {} ms for store {}, falling back to default 1000 ms",
+              timeWindowMs,
+              storeName);
+          timeWindowMs = 1000;
+        }
+        int capacityMultiple = rateLimiterType == VeniceRateLimiter.RateLimiterType.TOKEN_BUCKET_GREEDY_REFILL ? 5 : 2;
+        this.recordsThrottler = TokenBucket
+            .tokenBucketFromRcuPerSecond(recordsPerSecond, 1.0, timeWindowMs, capacityMultiple, Clock.systemUTC());
+        break;
+      case GUAVA_RATE_LIMITER:
+      default:
+        this.recordsThrottler = new GuavaRateLimiter(recordsPerSecond);
+        break;
+    }
+    LOGGER.info(
+        "Initialized incremental push records throttler for store {}: {} records/sec, type: {}",
+        storeName,
+        recordsPerSecond,
+        rateLimiterType);
   }
 
   /**

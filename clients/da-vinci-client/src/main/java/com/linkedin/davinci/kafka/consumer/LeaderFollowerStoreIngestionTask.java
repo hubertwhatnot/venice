@@ -30,8 +30,9 @@ import com.linkedin.davinci.stats.ingestion.heartbeat.HeartbeatLagMonitorAction;
 import com.linkedin.davinci.stats.ingestion.heartbeat.HeartbeatMonitoringService;
 import com.linkedin.davinci.storage.StorageService;
 import com.linkedin.davinci.storage.chunking.ChunkedValueManifestContainer;
-import com.linkedin.davinci.storage.chunking.GenericChunkingAdapter;
+import com.linkedin.davinci.storage.chunking.ChunkingUtils;
 import com.linkedin.davinci.storage.chunking.GenericRecordChunkingAdapter;
+import com.linkedin.davinci.storage.chunking.RawBytesChunkingAdapter;
 import com.linkedin.davinci.store.StorageEngine;
 import com.linkedin.davinci.store.StoragePartitionAdjustmentTrigger;
 import com.linkedin.davinci.store.cache.backend.ObjectCacheBackend;
@@ -89,6 +90,8 @@ import com.linkedin.venice.serialization.avro.AvroProtocolDefinition;
 import com.linkedin.venice.serialization.avro.InternalAvroSpecificSerializer;
 import com.linkedin.venice.serializer.RecordDeserializer;
 import com.linkedin.venice.stats.StatsErrorCode;
+import com.linkedin.venice.stats.dimensions.VeniceIngestionFailureReason;
+import com.linkedin.venice.stats.dimensions.VenicePartialUpdateOperation;
 import com.linkedin.venice.stats.dimensions.VeniceRegionLocality;
 import com.linkedin.venice.storage.protocol.ChunkedValueManifest;
 import com.linkedin.venice.utils.ByteUtils;
@@ -110,10 +113,10 @@ import com.linkedin.venice.writer.VeniceWriterOptions;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
@@ -176,7 +179,6 @@ import org.apache.logging.log4j.Logger;
  */
 public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
   private static final Logger LOGGER = LogManager.getLogger(LeaderFollowerStoreIngestionTask.class);
-  public static final String GLOBAL_RT_DIV_KEY_PREFIX = "GLOBAL_RT_DIV_KEY.";
   static final long VIEW_WRITER_CLOSE_TIMEOUT_IN_MS = 60000; // 60s
 
   /**
@@ -307,7 +309,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     this.kafkaClusterIdToUrlMap = serverConfig.getKafkaClusterIdToUrlMap();
     this.kafkaClusterIdToAliasMap = serverConfig.getKafkaClusterIdToAliasMap();
     this.localRegionName = serverConfig.getRegionName();
-    this.localRegionKafkaClusterId = computeLocalKafkaClusterId(kafkaClusterIdToAliasMap, localRegionName);
+    this.localRegionKafkaClusterId = RegionUtils.getLocalKafkaClusterId(kafkaClusterIdToAliasMap, localRegionName);
     if (builder.getVeniceViewWriterFactory() != null && !store.getViewConfigs().isEmpty()
         && !store.isFlinkVeniceViewsEnabled()) {
       viewWriters = builder.getVeniceViewWriterFactory().buildStoreViewWriters(store, version.getNumber());
@@ -544,6 +546,8 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
           partitionConsumptionState.setSkipKafkaMessage(false);
           partitionConsumptionState.setLeaderFollowerState(STANDBY);
           updateLeaderTopicOnFollower(partitionConsumptionState);
+          // Persist updated leaderTopic so blob transfer copies correct state
+          storageMetadataService.put(kafkaVersionTopic, partition, partitionConsumptionState.getOffsetRecord());
           // subscribe back to local VT/partition
           PubSubPosition subscribePosition = getLocalVtSubscribePosition(partitionConsumptionState);
           if (isGlobalRtDivEnabled()) {
@@ -570,12 +574,15 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
         } else {
           partitionConsumptionState.setLeaderFollowerState(STANDBY);
           updateLeaderTopicOnFollower(partitionConsumptionState);
+          // Persist updated leaderTopic so blob transfer copies correct state
+          storageMetadataService.put(kafkaVersionTopic, partition, partitionConsumptionState.getOffsetRecord());
         }
         // Make sure we stop consuming from leader upstream before we switch heartbeat monitoring.
         getHeartbeatMonitoringService().updateLagMonitor(
             topicName,
             partitionConsumptionState.getPartition(),
-            HeartbeatLagMonitorAction.SET_FOLLOWER_MONITOR);
+            HeartbeatLagMonitorAction.SET_FOLLOWER_MONITOR,
+            partitionConsumptionState.getReplicaId());
         LOGGER.info("Replica: {} moved to standby/follower state", partitionConsumptionState.getReplicaId());
 
         /**
@@ -615,6 +622,58 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     long checkStartTimeInNS = System.nanoTime();
     for (PartitionConsumptionState partitionConsumptionState: getPartitionConsumptionStateMap().values()) {
       final int partition = partitionConsumptionState.getPartition();
+
+      // Check if blob transfer has completed for this partition.
+      // If so, perform post-transfer work and Kafka subscribe on this SIT thread.
+      if (partitionConsumptionState.isBlobTransferInProgress()) {
+        CompletableFuture<Void> blobFuture = partitionConsumptionState.getPendingBlobTransfer();
+        if (blobFuture.isDone()) {
+          completeBlobTransferAndSubscribe(partitionConsumptionState);
+        }
+        // Skip all other checks while blob transfer is in progress (timeout, leader transition, etc.)
+        // since Kafka subscribe hasn't happened yet.
+        continue;
+      }
+
+      // Check if record transformer recovery has completed for this partition.
+      // If so, reinitialize PCS from storage and subscribe to Kafka.
+      if (partitionConsumptionState.isRecordTransformerRecoveryInProgress()) {
+        CompletableFuture<Void> recordTransformerFuture =
+            partitionConsumptionState.getPendingRecordTransformerRecovery();
+        if (recordTransformerFuture.isDone()) {
+          if (recordTransformerFuture.isCompletedExceptionally()) {
+            try {
+              recordTransformerFuture.get();
+            } catch (ExecutionException e) {
+              LOGGER.error(
+                  "Record transformer recovery failed for replica: {}",
+                  partitionConsumptionState.getReplicaId(),
+                  e.getCause());
+              // setLastStoreIngestionException is already called in submitRecordTransformerRecoveryAsync
+              partitionConsumptionState.setPendingRecordTransformerRecovery(null);
+              partitionConsumptionState.setPostRecordTransformerConsumerAction(null);
+            }
+          } else {
+            ConsumerAction consumerAction = partitionConsumptionState.getPostRecordTransformerConsumerAction();
+            partitionConsumptionState.setPendingRecordTransformerRecovery(null);
+            partitionConsumptionState.setPostRecordTransformerConsumerAction(null);
+            // Re-read offset from storage since onRecovery may have modified it
+            // (e.g., cleared offset when alwaysBootstrapFromVersionTopic=true).
+            PubSubTopicPartition topicPartition = partitionConsumptionState.getReplicaTopicPartition();
+            PartitionConsumptionState freshPcs =
+                reinitializePartitionConsumptionStateFromStorage(topicPartition, partition);
+            validateAndSubscribePartition(
+                consumerAction,
+                topicPartition,
+                partition,
+                topicPartition.getPubSubTopic().getName(),
+                freshPcs,
+                freshPcs.getOffsetRecord());
+          }
+        }
+        // Skip other checks while record transformer recovery is pending — Kafka subscribe hasn't happened yet.
+        continue;
+      }
 
       /**
        * Check whether the ingestion timeout for bootstrapping replicas.
@@ -686,7 +745,8 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
             getHeartbeatMonitoringService().updateLagMonitor(
                 getKafkaVersionTopic(),
                 partitionConsumptionState.getPartition(),
-                HeartbeatLagMonitorAction.SET_LEADER_MONITOR);
+                HeartbeatLagMonitorAction.SET_LEADER_MONITOR,
+                partitionConsumptionState.getReplicaId());
 
             /**
              * May adjust the underlying storage partition to optimize the ingestion performance.
@@ -777,9 +837,10 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
           break;
       }
     }
-    if (isMetricsEmissionEnabled()) {
-      hostLevelIngestionStats
-          .recordCheckLongRunningTasksLatency(LatencyUtils.getElapsedTimeFromNSToMS(checkStartTimeInNS));
+    double checkLatency = LatencyUtils.getElapsedTimeFromNSToMS(checkStartTimeInNS);
+    versionedIngestionStats.recordLongRunningTaskCheckTime(storeName, versionNumber, checkLatency);
+    if (isEmitTehutiMetricsEnabled()) {
+      hostLevelIngestionStats.recordCheckLongRunningTasksLatency(checkLatency);
     }
 
     if (pushTimeout) {
@@ -795,6 +856,13 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
         // For current / backup version, a replica's re-bootstrap timeout should not incur whole SIT closure.
         for (int partition: timeoutPartitions) {
           reportError(errorMsg, partition, ex);
+        }
+        versionedIngestionStats.recordIngestionFailureCount(
+            getStoreName(),
+            getVersionNumber(),
+            VeniceIngestionFailureReason.SERVING_VERSION_BOOTSTRAP_TIMEOUT);
+        if (isEmitTehutiMetricsEnabled()) {
+          hostLevelIngestionStats.recordIngestionFailure();
         }
       } else {
         throw ex;
@@ -974,6 +1042,14 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
   private static final long DOL_LOOPBACK_TIMEOUT_MS = 10 * 60 * 1000L;
 
   private boolean canSwitchToLeaderTopic(PartitionConsumptionState pcs) {
+    // Block leader switch while blob transfer is in progress
+    if (pcs.isBlobTransferInProgress()) {
+      LOGGER.debug(
+          "canSwitchToLeaderTopic returning false for replica: {} because blob transfer is in progress",
+          pcs.getReplicaId());
+      return false;
+    }
+
     // Check if DoL mechanism is enabled via config (system stores vs user stores)
     DolStamp dolStamp = pcs.getDolState();
     if (shouldUseDolMechanism() && dolStamp != null) {
@@ -1246,6 +1322,19 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
           newSourceTopicPartition,
           partitionConsumptionState.getReplicaId());
     }
+    // Reset the RT position so that preparePositionCheckpointAndStartConsumptionAsLeader will call
+    // calculateRtConsumptionStartPositions to compute the correct start position for the new topic.
+    // Without this reset, the stale position from the previous topic would be used, causing the leader
+    // to subscribe to the new topic at a meaningless offset. This is safe because:
+    // 1. We already unsubscribed and waited for all pending callbacks via waitForLastLeaderPersistFuture
+    // 2. leaderExecuteTopicSwitch is only called when switching to a DIFFERENT topic (guarded by the
+    // currentLeaderTopic.equals(newSourceTopic) check in checkLongRunningTaskState)
+    partitionConsumptionState
+        .setLatestProcessedRtPosition(NON_AA_REPLICATION_UPSTREAM_OFFSET_MAP_KEY, PubSubSymbolicPosition.EARLIEST);
+    // Also reset the checkpointed RT position in the OffsetRecord, since getLatestProcessedRtPosition()
+    // falls back to getCheckpointedRtPosition() when the in-memory value is EARLIEST.
+    partitionConsumptionState.getOffsetRecord()
+        .checkpointRtPosition(NON_AA_REPLICATION_UPSTREAM_OFFSET_MAP_KEY, PubSubSymbolicPosition.EARLIEST);
     partitionConsumptionState.getOffsetRecord().setLeaderTopic(newSourceTopic);
 
     preparePositionCheckpointAndStartConsumptionAsLeader(newSourceTopic, partitionConsumptionState, false);
@@ -1306,7 +1395,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
         try {
           if ((PubSubSymbolicPosition.EARLIEST.equals(latestConsumedRtPosition)
               && !PubSubSymbolicPosition.EARLIEST.equals(upstreamStartPosition))
-              || getTopicManager(kafkaURL).diffPosition(
+              || getTopicManager(kafkaURL).comparePosition(
                   Utils.createPubSubTopicPartitionFromLeaderTopicPartition(kafkaURL, leaderTopicPartition),
                   upstreamStartPosition,
                   latestConsumedRtPosition) > 0) {
@@ -1402,9 +1491,18 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
   }
 
   private boolean isConsumingFromRemoteVersionTopic(PartitionConsumptionState partitionConsumptionState) {
-    return !partitionConsumptionState.isEndOfPushReceived() && !isCurrentVersion.getAsBoolean()
-    // Do not enable remote consumption for the source fabric leader. Otherwise, it will produce extra messages.
-        && !Objects.equals(nativeReplicationSourceVersionTopicKafkaURL, localKafkaServer);
+    if (partitionConsumptionState.isEndOfPushReceived() || isCurrentVersion.getAsBoolean()) {
+      return false;
+    }
+    /**
+     * Resolve the NR source URL through the cluster URL resolver before comparing with localKafkaServer.
+     * The parent controller may set pushStreamSourceAddress using a different protocol address (e.g. plaintext)
+     * than the server's resolved local Kafka URL (e.g. SSL), causing a false mismatch.
+     */
+    String resolvedSourceUrl = kafkaClusterUrlResolver != null
+        ? kafkaClusterUrlResolver.apply(nativeReplicationSourceVersionTopicKafkaURL)
+        : nativeReplicationSourceVersionTopicKafkaURL;
+    return !Objects.equals(resolvedSourceUrl, localKafkaServer);
   }
 
   private boolean isLeaderConsumingRemoteRealTimeTopic(PartitionConsumptionState partitionConsumptionState) {
@@ -1800,7 +1898,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
           || (!partitionConsumptionState.isEndOfPushReceived() && ingestionTask.versionBootstrapCompleted)) {
         return;
       }
-      if (topicManager.diffPosition(pubSubTopicPartition, newUpstreamPosition, previousUpstreamPosition) >= 0) {
+      if (topicManager.comparePosition(pubSubTopicPartition, newUpstreamPosition, previousUpstreamPosition) >= 0) {
         return; // Rewind did not happen
       }
     } catch (PubSubTopicDoesNotExistException e) {
@@ -1966,8 +2064,9 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     partitionConsumptionState.setLastLeaderPersistFuture(leaderProducedRecordContext.getPersistedToDBFuture());
     long beforeProduceTimestampNS = System.nanoTime();
     produceFunction.accept(callback, leaderMetadataWrapper);
-    getHostLevelIngestionStats()
-        .recordLeaderProduceLatency(LatencyUtils.getElapsedTimeFromNSToMS(beforeProduceTimestampNS));
+    double enqueueLatency = LatencyUtils.getElapsedTimeFromNSToMS(beforeProduceTimestampNS);
+    getHostLevelIngestionStats().recordLeaderProduceLatency(enqueueLatency);
+    getVersionIngestionStats().recordProducerEnqueueTime(storeName, versionNumber, enqueueLatency);
 
     try {
       if (shouldSendGlobalRtDiv(consumerRecord, partitionConsumptionState, kafkaUrl)) {
@@ -2157,6 +2256,15 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
         if (partitionConsumptionState.consumeRemotely()
             && currentLeaderTopic.isVersionTopicOrStreamReprocessingTopic()) {
           if (partitionConsumptionState.skipKafkaMessage()) {
+            /**
+             * Regional system stores (meta_store, push_status_store) have their NR source set to
+             * a remote region. After consuming EOP from the remote VT, skipKafkaMessage is set to
+             * filter out subsequent messages. The TopicSwitch on the remote VT points to the remote
+             * region's RT, but each region must consume its own local RT. By skipping all post-EOP
+             * messages (including the remote TopicSwitch), the leader falls through to
+             * checkLongRunningTaskState() which switches to the local VT where the local
+             * controller's TopicSwitch correctly points to the local RT.
+             */
             String msg = "Skipping messages after EOP in remote version topic. Replica: "
                 + partitionConsumptionState.getReplicaId();
             if (!REDUNDANT_LOGGING_FILTER.isRedundantException(msg)) {
@@ -2218,7 +2326,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
         try {
           if (!PubSubSymbolicPosition.EARLIEST.equals(lastProcessedVtPos)
               && topicManagerRepository.getLocalTopicManager()
-                  .diffPosition(record.getTopicPartition(), lastProcessedVtPos, record.getPosition()) >= 0) {
+                  .comparePosition(record.getTopicPartition(), lastProcessedVtPos, record.getPosition()) >= 0) {
             String message = partitionConsumptionState.getLeaderFollowerState() + " replica: "
                 + partitionConsumptionState.getReplicaId() + " had already processed the record";
             if (!REDUNDANT_LOGGING_FILTER.isRedundantException(message)) {
@@ -2313,6 +2421,11 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     }
   }
 
+  /**
+   * Records leader/follower throughput breakdown. These Tehuti host-level calls are intentionally NOT gated by
+   * {@link #emitTehutiMetrics} — they are throughput rate counters (same as {@code recordTotalRecordsConsumed} and
+   * {@code recordTotalBytesConsumed}) that must aggregate across all versions to provide accurate host-level rates.
+   */
   @Override
   protected void recordProcessedRecordStats(
       PartitionConsumptionState partitionConsumptionState,
@@ -2349,10 +2462,14 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     return (double) recordSize / getMaxRecordSizeBytes();
   }
 
+  /** Records the ratio of assembled record size to the configured maximum. */
   @Override
   protected final void recordAssembledRecordSizeRatio(double ratio, long currentTimeMs) {
     if (getMaxRecordSizeBytes() != VeniceWriter.UNLIMITED_MAX_RECORD_SIZE && ratio > 0) {
-      hostLevelIngestionStats.recordAssembledRecordSizeRatio(ratio, currentTimeMs);
+      versionedIngestionStats.recordAssembledSizeRatio(storeName, versionNumber, ratio);
+      if (isEmitTehutiMetricsEnabled()) {
+        hostLevelIngestionStats.recordAssembledRecordSizeRatio(ratio, currentTimeMs);
+      }
     }
   }
 
@@ -2372,25 +2489,6 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
           regionLocality);
       hostLevelIngestionStats.recordTotalRegionHybridBytesConsumed(kafkaClusterId, producedRecordSize, currentTimeMs);
     }
-  }
-
-  /**
-   * Finds the Kafka cluster ID for the local region. Each region has exactly one primary Kafka
-   * cluster whose alias matches the region name. Separate RT topic clusters for incremental pushes
-   * use a "{region}_sep" alias convention and are treated as distinct regions, so they won't match.
-   *
-   * @return the local cluster ID, or -1 if not found
-   */
-  static int computeLocalKafkaClusterId(Int2ObjectMap<String> clusterIdToAlias, String localRegionName) {
-    if (localRegionName == null || localRegionName.isEmpty()) {
-      return -1;
-    }
-    for (Int2ObjectMap.Entry<String> entry: clusterIdToAlias.int2ObjectEntrySet()) {
-      if (localRegionName.equals(entry.getValue())) {
-        return entry.getIntKey();
-      }
-    }
-    return -1;
   }
 
   @Override
@@ -2518,13 +2616,11 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     LeaderCompleteState leaderCompleteState =
         LeaderCompleteState.getLeaderCompleteState(partitionConsumptionState.isCompletionReported());
     /**
-     * The maximum value between the original producer timestamp and the timestamp when the message is added to the RT topic is used:
-     * This approach addresses scenarios wrt clock drift where the producer's timestamp is consistently delayed by several minutes,
-     * causing it not to align with the {@link com.linkedin.davinci.config.VeniceServerConfig#leaderCompleteStateCheckValidIntervalMs}
-     * interval. The likelihood of simultaneous significant time discrepancies between the leader (producer) and the RT should be very
-     * rare, making this a viable workaround. In cases where the time discrepancy is reversed, the follower may complete slightly earlier
-     * than expected. However, this should not pose a significant issue as the completion of the leader, indicated by the leader
-     * completed header, is a prerequisite for the follower completion and is expected to occur shortly thereafter.
+     * Use the maximum of the pub-sub message timestamp and the producer timestamp to guard against clock drift.
+     * When the pub-sub system provides a broker timestamp distinct from the producer timestamp, this picks the
+     * later of the two, protecting against producer clock lag. When the pub-sub system does not provide
+     * per-message timestamps (getPubSubMessageTime() falls back to the producer timestamp), both values are
+     * identical and this is effectively a no-op.
      */
     long producerTimeStamp =
         max(consumerRecord.getPubSubMessageTime(), consumerRecord.getValue().producerMetadata.messageTimestamp);
@@ -2572,6 +2668,11 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
   /**
    * Record a regular data record timestamp to the heartbeat monitoring service.
    * Called only when record-level timestamp tracking is enabled (checked by caller).
+   *
+   * When {@code perRecordBatchOtelMetricsEnabled} is disabled (default), per-record tracking is skipped before
+   * EOP. During batch ingestion the producer metadata timestamp from VPJ measures push duration rather than
+   * replication lag, producing a meaningless metric. After EOP, tracking resumes for hybrid stores consuming
+   * from RT. Batch-only stores effectively skip entirely since no data records arrive after EOP.
    */
   @Override
   protected void trackRecordReceived(
@@ -2582,6 +2683,17 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     if (hbService == null) {
       return;
     }
+
+    if (consumerRecord.getKey().isControlMessage()) {
+      return;
+    }
+
+    // Skip during batch ingestion (pre-EOP) unless explicitly enabled. VPJ producer timestamps are not
+    // meaningful for lag during the batch portion.
+    if (!perRecordBatchOtelMetricsEnabled && !partitionConsumptionState.isEndOfPushReceived()) {
+      return;
+    }
+
     String region =
         isDaVinciClient() ? serverConfig.getRegionName() : serverConfig.getKafkaClusterUrlToAliasMap().get(pubSubUrl);
     long messageTimestamp = consumerRecord.getValue().getProducerMetadata().getMessageTimestamp();
@@ -2939,7 +3051,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
                     .asyncSendControlMessage(
                         controlMessage,
                         versionTopicPartitionToBeProduced,
-                        new HashMap<>(),
+                        Collections.emptyMap(),
                         callback,
                         leaderMetadataWrapper),
                 partition,
@@ -2971,7 +3083,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
                     .asyncSendControlMessage(
                         controlMessage,
                         consumerRecord.getTopicPartition().getPartitionNumber(),
-                        new HashMap<>(),
+                        Collections.emptyMap(),
                         callback,
                         DEFAULT_LEADER_METADATA_WRAPPER),
                 partition,
@@ -2989,7 +3101,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
                     .asyncSendControlMessage(
                         controlMessage,
                         consumerRecord.getTopicPartition().getPartitionNumber(),
-                        new HashMap<>(),
+                        Collections.emptyMap(),
                         callback,
                         DEFAULT_LEADER_METADATA_WRAPPER),
                 partition,
@@ -3052,7 +3164,8 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     }
 
     try {
-      PartitionTracker vtDiv = consumerDiv.cloneVtProducerStates(partition); // has latest consumed VT position
+      // VT DIV contains the latest consumed VT position (LCVP)
+      PartitionTracker vtDiv = consumerDiv.cloneVtProducerStates(partition, true);
       CompletableFuture<Void> lastFuture = pcs.getLastQueuedRecordPersistedFuture();
       storeBufferService.execSyncOffsetFromSnapshotAsync(topicPartition, vtDiv, lastFuture, this);
       // Reset consumer-side VT bytes so the size-based condition in shouldSyncOffsetFromSnapshot does not keep
@@ -3148,8 +3261,9 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
         if (lastFuture != null) {
           long synchronizeStartTimeInNS = System.nanoTime();
           lastFuture.get(WAITING_TIME_FOR_LAST_RECORD_TO_BE_PROCESSED, MILLISECONDS);
-          hostLevelIngestionStats
-              .recordLeaderProducerSynchronizeLatency(LatencyUtils.getElapsedTimeFromNSToMS(synchronizeStartTimeInNS));
+          double syncLatency = LatencyUtils.getElapsedTimeFromNSToMS(synchronizeStartTimeInNS);
+          hostLevelIngestionStats.recordLeaderProducerSynchronizeLatency(syncLatency);
+          versionedIngestionStats.recordProducerSynchronizeTime(storeName, versionNumber, syncLatency);
         }
       } catch (InterruptedException e) {
         LOGGER.warn(
@@ -3242,6 +3356,35 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     pcs.setLatestConsumedRtPosition(NON_AA_REPLICATION_UPSTREAM_OFFSET_MAP_KEY, pubSubPosition);
   }
 
+  @Override
+  protected void consumerBatchUnsubscribeAllTopics() {
+    Set<PubSubTopicPartition> allPartitions = new HashSet<>();
+    for (PartitionConsumptionState pcs: getPartitionConsumptionStateMap().values()) {
+      PubSubTopic leaderTopic = pcs.getOffsetRecord().getLeaderTopic(getPubSubTopicRepository());
+      int partitionId = pcs.getPartition();
+      if (pcs.getLeaderFollowerState().equals(LEADER) && leaderTopic != null) {
+        allPartitions.add(new PubSubTopicPartitionImpl(leaderTopic, partitionId));
+        if (isSeparatedRealtimeTopicEnabled() && leaderTopic.isRealTime()) {
+          allPartitions.add(new PubSubTopicPartitionImpl(getSeparateRealTimeTopic(), partitionId));
+        }
+      } else {
+        allPartitions.add(new PubSubTopicPartitionImpl(getVersionTopic(), partitionId));
+      }
+      if (pcs.getVeniceWriterLazyRef() != null) {
+        pcs.getVeniceWriterLazyRef().ifPresent(vw -> {
+          try {
+            vw.closePartition(partitionId);
+          } catch (Exception e) {
+            LOGGER.error("Failed to close VeniceWriter partition {}", partitionId, e);
+          }
+        });
+      }
+    }
+    if (!allPartitions.isEmpty()) {
+      consumerBatchUnsubscribe(allPartitions);
+    }
+  }
+
   /**
    * Unsubscribe from all the topics being consumed for the partition in partitionConsumptionState
    */
@@ -3316,7 +3459,9 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
         long startTimeInNS = System.nanoTime();
         // We need to expand the front of the returned bytebuffer to make room for schema header insertion
         ByteBuffer result = compressor.get().compress(data, ByteUtils.SIZE_OF_INT);
-        hostLevelIngestionStats.recordLeaderCompressLatency(LatencyUtils.getElapsedTimeFromNSToMS(startTimeInNS));
+        double compressLatency = LatencyUtils.getElapsedTimeFromNSToMS(startTimeInNS);
+        hostLevelIngestionStats.recordLeaderCompressLatency(compressLatency);
+        versionedIngestionStats.recordProducerCompressTime(storeName, versionNumber, compressLatency);
         return result;
       } catch (IOException e) {
         // throw a loud exception if something goes wrong here
@@ -3445,6 +3590,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
 
         final byte[] updatedValueBytes;
         final ChunkedValueManifest oldValueManifest = valueManifestContainer.getManifest();
+        final int incomingUpdatePayloadSize = update.updateValue.remaining();
         WriteComputeResult writeComputeResult;
         try {
           long writeComputeStartTimeInNS = System.nanoTime();
@@ -3459,11 +3605,24 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
               update.updateSchemaId,
               readerUpdateProtocolVersion);
           updatedValueBytes = compressor.get().compress(writeComputeResult.getUpdatedValueBytes());
-          hostLevelIngestionStats
-              .recordWriteComputeUpdateLatency(LatencyUtils.getElapsedTimeFromNSToMS(writeComputeStartTimeInNS));
+          double wcUpdateLatency = LatencyUtils.getElapsedTimeFromNSToMS(writeComputeStartTimeInNS);
+          hostLevelIngestionStats.recordWriteComputeUpdateLatency(wcUpdateLatency);
+          versionedIngestionStats
+              .recordPartialUpdateTime(storeName, versionNumber, VenicePartialUpdateOperation.UPDATE, wcUpdateLatency);
         } catch (Exception e) {
           setWriteComputeFailureCode(StatsErrorCode.WRITE_COMPUTE_UPDATE_FAILURE.code);
           throw new RuntimeException(e);
+        }
+
+        // Partial-update amplification detection (outside partial-update try-catch to avoid masking failures)
+        if (updatedValueBytes != null) {
+          detectPartialUpdateAmplification(
+              partitionConsumptionState,
+              keyBytes,
+              incomingUpdatePayloadSize,
+              updatedValueBytes.length,
+              storeName,
+              versionNumber);
         }
 
         if (updatedValueBytes == null) {
@@ -3727,14 +3886,17 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
   }
 
   /**
-   * The Global RT DIV is produced on a per-broker basis, so the name includes the broker URL for differentiation.
+   * The Global RT DIV key includes the partition ID to prevent collisions when a server hosts multiple partitions,
+   * and the broker URL to distinguish between different upstream brokers.
    */
-  public static String getGlobalRtDivKeyName(String brokerUrl) {
-    return GLOBAL_RT_DIV_KEY_PREFIX + brokerUrl;
+  public static String getGlobalRtDivKeyName(int partitionId, String brokerUrl) {
+    return GLOBAL_RT_DIV_KEY_PREFIX + partitionId + "." + brokerUrl;
   }
 
-  public byte[] getGlobalRtDivKeyBytes(String brokerUrl) {
-    return globalRtDivKeyBytesCache.computeIfAbsent(brokerUrl, url -> getGlobalRtDivKeyName(url).getBytes());
+  public byte[] getGlobalRtDivKeyBytes(int partitionId, String brokerUrl) {
+    return globalRtDivKeyBytesCache.computeIfAbsent(
+        partitionId + "." + brokerUrl,
+        k -> getGlobalRtDivKeyName(partitionId, brokerUrl).getBytes(StandardCharsets.UTF_8));
   }
 
   /**
@@ -3752,12 +3914,13 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
       long beforeProcessingRecordTimestampNs,
       LeaderMetadataWrapper leaderMetadataWrapper,
       LeaderProducedRecordContext context) {
-    final byte[] keyBytes = getGlobalRtDivKeyBytes(brokerUrl);
+    final byte[] keyBytes = getGlobalRtDivKeyBytes(partition, brokerUrl);
     final PubSubTopicPartition topicPartition = previousMessage.getTopicPartition();
     TopicType realTimeTopicType = TopicType.of(REALTIME_TOPIC_TYPE, brokerUrl);
 
     // Snapshot the RT DIV (single broker URL) in preparation to be produced
-    PartitionTracker vtDiv = consumerDiv.cloneVtProducerStates(partition); // has latest consumed vt position (LCVP)
+    // VT DIV contains the latest consumed VT position (LCVP)
+    PartitionTracker vtDiv = consumerDiv.cloneVtProducerStates(partition, true);
     PartitionTracker rtDiv = consumerDiv.cloneRtProducerStates(partition, brokerUrl);
     Map<CharSequence, ProducerPartitionState> rtDivPartitionStates = rtDiv.getPartitionStates(realTimeTopicType);
 
@@ -3777,10 +3940,17 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
         topicPartition,
         vtDiv);
 
-    // Get the old value manifest which contains the list of old chunks, so they can be deleted
-    final int schemaId = AvroProtocolDefinition.GLOBAL_RT_DIV_STATE.getCurrentProtocolVersion();
+    // Read the old manifest (if any) so VeniceWriter can delete orphaned old chunks in Kafka.
     ChunkedValueManifestContainer valueManifestContainer = new ChunkedValueManifestContainer();
-    readGlobalRtDivState(keyBytes, schemaId, topicPartition, valueManifestContainer);
+    byte[] manifestKey = ChunkingUtils.KEY_WITH_CHUNKING_SUFFIX_SERIALIZER.serializeNonChunkedKey(keyBytes);
+    byte[] oldRaw = storageEngine.getGlobalRtDivMetadata(manifestKey);
+    if (oldRaw != null && oldRaw.length >= ValueRecord.SCHEMA_HEADER_LENGTH) {
+      int schemaId = ValueRecord.parseSchemaId(oldRaw);
+      if (schemaId == AvroProtocolDefinition.CHUNKED_VALUE_MANIFEST.getCurrentProtocolVersion()) {
+        valueManifestContainer
+            .setManifest(ChunkingUtils.CHUNKED_VALUE_MANIFEST_SERIALIZER.deserialize(oldRaw, schemaId));
+      }
+    }
 
     // TODO: remove. this is a temporary log for debugging while the feature is in its infancy
     LOGGER.info(
@@ -3885,12 +4055,14 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
   }
 
   /**
-   * Reads a GlobalRtDivState value from the storage engine. Returns null if the value does not exist.
+   * Reads a GlobalRtDivState value from the metadata storage partition.
+   * Returns null if the key does not carry the expected prefix or the value does not exist.
+   * For chunked states, chunk assembly is performed at read time via {@link RawBytesChunkingAdapter}.
    *
-   * @param keyBytes the serialized key for the value
-   * @param readerValueSchemaID the schemaId to use for deserialization
+   * @param keyBytes the serialized key for the value (without any chunking suffix)
+   * @param readerValueSchemaID the schemaId to use when deserializing the assembled value
    * @param topicPartition the topic/partition for the value
-   * @param manifestContainer a container to store any manifest information retrieved from the storage engine
+   * @param manifestContainer populated with the {@link ChunkedValueManifest} if the value was chunked
    * @return the deserialized GlobalRtDivState object, or null if the value does not exist
    */
   GlobalRtDivState readGlobalRtDivState(
@@ -3898,13 +4070,26 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
       int readerValueSchemaID,
       PubSubTopicPartition topicPartition,
       ChunkedValueManifestContainer manifestContainer) {
-    ByteBuffer valueBytes;
+    final String key = new String(keyBytes, StandardCharsets.UTF_8);
+    if (!key.startsWith(GLOBAL_RT_DIV_KEY_PREFIX)) {
+      return null;
+    }
+    final int partitionId = topicPartition.getPartitionNumber();
+    // Extract brokerUrl for logging (key format: GLOBAL_RT_DIV_KEY.{partitionId}.{brokerUrl})
+    final String afterPrefix = key.substring(GLOBAL_RT_DIV_KEY_PREFIX.length());
+    final int dotIdx = afterPrefix.indexOf('.');
+    final String brokerUrl = dotIdx >= 0 ? afterPrefix.substring(dotIdx + 1) : afterPrefix;
+
+    final BiFunction<Integer, ByteBuffer, byte[]> metadataGetter =
+        (part, keyBuf) -> storageEngine.getGlobalRtDivMetadata(ByteUtils.extractByteArray(keyBuf));
+    ByteBuffer assembledBytes;
     try {
-      valueBytes = (ByteBuffer) GenericChunkingAdapter.INSTANCE.get(
-          storageEngine,
-          topicPartition.getPartitionNumber(),
+      assembledBytes = RawBytesChunkingAdapter.INSTANCE.get(
+          metadataGetter,
+          storageEngine.getStoreVersionName(),
+          partitionId,
           ByteBuffer.wrap(keyBytes),
-          isChunked,
+          true, // must be true because Global RT DIV could always be large and require chunking
           null,
           null,
           NoOpReadResponseStats.SINGLETON,
@@ -3913,33 +4098,34 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
           compressor.get(),
           manifestContainer);
     } catch (Exception e) {
-      // TODO: evaluate whether these logs can be set to debug
-      LOGGER.error(
-          "Unable to retrieve the stored value bytes for key: {}, topic-partition: {}",
-          new String(keyBytes),
+      // GlobalRtDivState loading is best-effort. Any failure (e.g. storage not initialized,
+      // compressor dictionary not yet available before SOP is consumed on secondary-fabric leaders)
+      // should not propagate and kill ingestion.
+      LOGGER.warn(
+          "Unable to read Global RT DIV state for topic-partition: {}, brokerUrl: {}",
           topicPartition,
+          brokerUrl,
           e);
       return null;
     }
-
-    if (valueBytes == null) {
-      // TODO: evaluate whether these logs can be set to debug
-      LOGGER.warn(
-          "No value found in the storage engine for key: {}, topic-partition: {}",
-          new String(keyBytes),
-          topicPartition);
+    if (assembledBytes == null) {
       return null;
     }
+    return deserializeGlobalRtDivState(ByteUtils.extractByteArray(assembledBytes), keyBytes, topicPartition);
+  }
 
+  private GlobalRtDivState deserializeGlobalRtDivState(
+      byte[] serializedValueBytes,
+      byte[] keyBytes,
+      PubSubTopicPartition topicPartition) {
     try {
-      return globalRtDivStateSerializer.deserialize(
-          ByteUtils.extractByteArray(valueBytes),
-          AvroProtocolDefinition.GLOBAL_RT_DIV_STATE.getCurrentProtocolVersion());
+      return globalRtDivStateSerializer
+          .deserialize(serializedValueBytes, AvroProtocolDefinition.GLOBAL_RT_DIV_STATE.getCurrentProtocolVersion());
     } catch (Exception e) {
       // TODO: evaluate whether these logs can be set to debug
       LOGGER.error(
           "Unable to deserialize stored value bytes for key: {}, topic-partition: {}",
-          new String(keyBytes),
+          new String(keyBytes, StandardCharsets.UTF_8),
           topicPartition,
           e);
       return null;
@@ -3958,6 +4144,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
       PubSubTopicPartition topicPartition,
       ChunkedValueManifestContainer manifestContainer) {
     final GenericRecord currValue;
+    hostLevelIngestionStats.recordWriteComputeLookupCount();
     PartitionConsumptionState.TransientRecord transientRecord = partitionConsumptionState.getTransientRecord(keyBytes);
     if (transientRecord == null) {
       try {
@@ -3975,14 +4162,17 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
                 storeDeserializerCache,
                 compressor.get(),
                 manifestContainer));
-        hostLevelIngestionStats
-            .recordWriteComputeLookUpLatency(LatencyUtils.getElapsedTimeFromNSToMS(lookupStartTimeInNS));
+        double wcLookupLatency = LatencyUtils.getElapsedTimeFromNSToMS(lookupStartTimeInNS);
+        hostLevelIngestionStats.recordWriteComputeLookUpLatency(wcLookupLatency);
+        versionedIngestionStats
+            .recordPartialUpdateTime(storeName, versionNumber, VenicePartialUpdateOperation.QUERY, wcLookupLatency);
       } catch (Exception e) {
         setWriteComputeFailureCode(StatsErrorCode.WRITE_COMPUTE_DESERIALIZATION_FAILURE.code);
         throw e;
       }
     } else {
       hostLevelIngestionStats.recordWriteComputeCacheHitCount();
+      versionedIngestionStats.recordPartialUpdateCacheHitCount(storeName, versionNumber);
       // construct currValue from this transient record only if it's not null.
       if (transientRecord.getValue() != null) {
         try {
@@ -4042,14 +4232,13 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     final PubSubTopic topic = pcs.getOffsetRecord().getLeaderTopic(getPubSubTopicRepository());
     final PubSubTopicPartition topicPartition = new PubSubTopicPartitionImpl(topic, pcs.getPartition());
 
-    String globalRtDivKey = getGlobalRtDivKeyName(brokerUrl);
-    byte[] keyBytes = globalRtDivKey.getBytes();
-    final ChunkedValueManifestContainer valueManifestContainer = new ChunkedValueManifestContainer();
+    byte[] keyBytes = getGlobalRtDivKeyBytes(partition, brokerUrl);
     GlobalRtDivState globalRtDivState = readGlobalRtDivState(
         keyBytes,
         AvroProtocolDefinition.GLOBAL_RT_DIV_STATE.getCurrentProtocolVersion(),
         topicPartition,
-        valueManifestContainer);
+        new ChunkedValueManifestContainer());
+
     if (globalRtDivState == null) {
       // If the GlobalRtDivState is not present, it could be acceptable if this could be the first leader to be elected
       // Object not existing could be problematic if this isn't the first leader (detected via nonzero leaderPosition)
@@ -4110,6 +4299,35 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
 
   private boolean isIngestingSystemStore() {
     return isSystemStore;
+  }
+
+  /**
+   * Shared partial-update amplification detection logic for both LF and AA paths.
+   * Records the event and, if the reporting window has elapsed, logs and emits the OTel counter.
+   *
+   * @param resultSizeBytes size of the result value — {@code byte[].length} in LF, {@code ByteBuffer.remaining()} in AA
+   */
+  protected void detectPartialUpdateAmplification(
+      PartitionConsumptionState partitionConsumptionState,
+      byte[] keyBytes,
+      int requestSizeBytes,
+      int resultSizeBytes,
+      String storeName,
+      int versionNumber) {
+    long reportIntervalMs = serverConfig.getPartialUpdateAmplificationReportIntervalMs();
+    if (reportIntervalMs <= 0) {
+      return; // Feature disabled — no lock, no detector creation
+    }
+    int largeResultThreshold = serverConfig.getPartialUpdateLargeResultLogThresholdBytes();
+    PartialUpdateAmplificationDetector amplificationDetector =
+        partitionConsumptionState.getOrCreatePartialUpdateAmplificationDetector(reportIntervalMs);
+    PartialUpdateAmplificationDetector.AmplificationReport ampReport =
+        amplificationDetector.recordAndMaybeReport(keyBytes, requestSizeBytes, resultSizeBytes, largeResultThreshold);
+    if (ampReport != null) {
+      LOGGER
+          .warn("Partial-update amplification report for {}\n{}", partitionConsumptionState.getReplicaId(), ampReport);
+      versionedIngestionStats.recordPartialUpdateAmplificationAlertCount(storeName, versionNumber);
+    }
   }
 
   /**
@@ -4482,9 +4700,11 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
       }
       viewWriterFutures[index++] = viewWriterRecordProcessor.apply(writer, viewPartitionSet);
     }
-    hostLevelIngestionStats.recordViewProducerLatency(LatencyUtils.getElapsedTimeFromMsToMs(preprocessingTime));
+    double viewProduceLatency = LatencyUtils.getElapsedTimeFromMsToMs(preprocessingTime);
+    hostLevelIngestionStats.recordViewProducerLatency(viewProduceLatency);
+    versionedIngestionStats.recordViewWriterProduceTime(storeName, versionNumber, viewProduceLatency);
     CompletableFuture.allOf(viewWriterFutures).whenCompleteAsync((value, exception) -> {
-      hostLevelIngestionStats.recordViewProducerAckLatency(LatencyUtils.getElapsedTimeFromMsToMs(preprocessingTime));
+      double viewAckLatency = LatencyUtils.getElapsedTimeFromMsToMs(preprocessingTime);
       if (exception == null) {
         versionTopicWrite.run();
         currentVersionTopicWrite.complete(null);
@@ -4493,6 +4713,8 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
         this.setIngestionException(partitionConsumptionState.getPartition(), veniceException);
         currentVersionTopicWrite.completeExceptionally(veniceException);
       }
+      hostLevelIngestionStats.recordViewProducerAckLatency(viewAckLatency);
+      versionedIngestionStats.recordViewWriterAckTime(storeName, versionNumber, viewAckLatency);
     });
 
     partitionConsumptionState.setLastVTProduceCallFuture(currentVersionTopicWrite);

@@ -65,6 +65,7 @@ import com.linkedin.venice.service.AbstractVeniceService;
 import com.linkedin.venice.service.ICProvider;
 import com.linkedin.venice.stats.TehutiUtils;
 import com.linkedin.venice.utils.DaemonThreadFactory;
+import com.linkedin.venice.utils.LogContext;
 import com.linkedin.venice.utils.Utils;
 import com.linkedin.venice.utils.concurrent.VeniceConcurrentHashMap;
 import io.tehuti.metrics.MetricsRepository;
@@ -117,8 +118,7 @@ public class DaVinciBackend implements Closeable {
   private final RocksDBMemoryStats rocksDBMemoryStats;
   private StorageService storageService;
   private final KafkaStoreIngestionService ingestionService;
-  private final ScheduledExecutorService executor =
-      Executors.newSingleThreadScheduledExecutor(new DaemonThreadFactory("DaVinciBackend"));
+  private final ScheduledExecutorService executor;
   private final Map<String, StoreBackend> storeByNameMap = new VeniceConcurrentHashMap<>();
   private final Map<String, VersionBackend> versionByTopicMap = new VeniceConcurrentHashMap<>();
   private final StorageMetadataService storageMetadataService;
@@ -147,6 +147,8 @@ public class DaVinciBackend implements Closeable {
       useDaVinciSpecificExecutionStatusForError = backendConfig.useDaVinciSpecificExecutionStatusForError();
       writeBatchingPushStatus = backendConfig.getDaVinciPushStatusCheckIntervalInMs() >= 0;
       this.configLoader = configLoader;
+      this.executor = Executors.newSingleThreadScheduledExecutor(
+          new DaemonThreadFactory("DaVinciBackend", configLoader.getVeniceServerConfig().getLogContext()));
       metricsRepository = Optional.ofNullable(clientConfig.getMetricsRepository())
           .orElse(TehutiUtils.getMetricsRepository(DAVINCI_CLIENT.getName()));
       VeniceMetadataRepositoryBuilder veniceMetadataRepositoryBuilder =
@@ -186,7 +188,8 @@ public class DaVinciBackend implements Closeable {
           ? new RocksDBMemoryStats(
               metricsRepository,
               "RocksDBMemoryStats",
-              backendConfig.getRocksDBServerConfig().isRocksDBPlainTableFormatEnabled())
+              backendConfig.getRocksDBServerConfig().isRocksDBPlainTableFormatEnabled(),
+              configLoader.getVeniceClusterConfig().getClusterName())
           : null;
 
       /**
@@ -230,8 +233,10 @@ public class DaVinciBackend implements Closeable {
       cacheBackend = cacheConfig
           .map(objectCacheConfig -> new ObjectCacheBackend(clientConfig, objectCacheConfig, schemaRepository));
 
-      HeartbeatMonitoringServiceStats heartbeatMonitoringServiceStats =
-          new HeartbeatMonitoringServiceStats(metricsRepository, "da-vinci");
+      HeartbeatMonitoringServiceStats heartbeatMonitoringServiceStats = new HeartbeatMonitoringServiceStats(
+          metricsRepository,
+          "da-vinci",
+          configLoader.getVeniceClusterConfig().getClusterName());
       heartbeatMonitoringService = new HeartbeatMonitoringService(
           metricsRepository,
           readOnlyStoreRepository,
@@ -316,11 +321,17 @@ public class DaVinciBackend implements Closeable {
             .setBlobTransferSSLFactory(BlobTransferUtils.createSSLFactoryForBlobTransferInDVC(configLoader))
             .setBlobTransferAclHandler(BlobTransferUtils.createAclHandler(configLoader))
             .setPushStatusNotifierSupplier(() -> ingestionListener)
+            .setLogContext(backendConfig.getLogContext())
             .build();
       } else {
         aggVersionedBlobTransferStats = null;
         aggBlobTransferStats = null;
         blobTransferManager = null;
+      }
+
+      // Inject blob transfer manager into ingestion service so SIT can use it
+      if (blobTransferManager != null) {
+        ingestionService.setBlobTransferManager(blobTransferManager);
       }
 
       bootstrap();
@@ -404,7 +415,6 @@ public class DaVinciBackend implements Closeable {
         storageMetadataService,
         ingestionService,
         getStorageService(),
-        blobTransferManager,
         configLoader.getVeniceServerConfig());
     ingestionBackend.addIngestionNotifier(ingestionListener);
   }
@@ -416,8 +426,10 @@ public class DaVinciBackend implements Closeable {
     cacheBackend.ifPresent(
         objectCacheBackend -> storeRepository
             .unregisterStoreDataChangedListener(objectCacheBackend.getCacheInvalidatingStoreChangeListener()));
-    ExecutorService storeBackendCloseExecutor =
-        Executors.newCachedThreadPool(new DaemonThreadFactory("DaVinciBackend-StoreBackend-Close"));
+    ExecutorService storeBackendCloseExecutor = Executors.newCachedThreadPool(
+        new DaemonThreadFactory(
+            "DaVinciBackend-StoreBackend-Close",
+            configLoader.getVeniceServerConfig().getLogContext()));
     for (StoreBackend storeBackend: storeByNameMap.values()) {
       /**
        * {@link StoreBackend#close()} is time-consuming since the internal {@link VersionBackend#close()} call triggers
@@ -679,6 +691,16 @@ public class DaVinciBackend implements Closeable {
     }
 
     storeClientTypes.put(storeName, newClientType);
+
+    // Disable blob transfer for version-specific or stateless clients
+    if (isVersionSpecific || isStatelessRecordTransformer(storeName)) {
+      ingestionService.registerBlobTransferDisabled(storeName);
+    }
+  }
+
+  private boolean isStatelessRecordTransformer(String storeName) {
+    InternalDaVinciRecordTransformerConfig config = ingestionService.getInternalRecordTransformerConfig(storeName);
+    return config != null && !config.getRecordTransformerConfig().getStoreRecordsInDaVinci();
   }
 
   public synchronized void unregisterStoreClient(String storeName, Integer storeVersion) {
@@ -697,6 +719,8 @@ public class DaVinciBackend implements Closeable {
     if (newCount <= 0) {
       storeClientRefCounts.remove(storeName);
       storeClientTypes.remove(storeName);
+      ingestionService.unregisterBlobTransferDisabled(storeName);
+      ingestionService.unregisterRecordTransformerConfig(storeName);
       if (storeVersion != null) {
         versionSpecificStoreVersions.remove(storeName);
       }
@@ -882,11 +906,14 @@ public class DaVinciBackend implements Closeable {
   }
 
   static class BootstrappingAwareCompletableFuture {
-    private ScheduledExecutorService scheduledExecutor =
-        Executors.newSingleThreadScheduledExecutor(new DaemonThreadFactory("DaVinci_Bootstrapping_Check_Executor"));
+    private ScheduledExecutorService scheduledExecutor;
     public final CompletableFuture<Void> bootstrappingFuture = new CompletableFuture<>();
 
     public BootstrappingAwareCompletableFuture(DaVinciBackend backend) {
+      LogContext logContext =
+          backend.configLoader != null ? backend.configLoader.getVeniceServerConfig().getLogContext() : null;
+      this.scheduledExecutor = Executors.newSingleThreadScheduledExecutor(
+          new DaemonThreadFactory("DaVinci_Bootstrapping_Check_Executor", logContext));
       scheduledExecutor.scheduleAtFixedRate(() -> {
         if (bootstrappingFuture.isDone()) {
           return;

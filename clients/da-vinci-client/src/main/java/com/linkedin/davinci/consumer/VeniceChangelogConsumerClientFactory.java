@@ -165,29 +165,20 @@ public class VeniceChangelogConsumerClientFactory {
     return getStatefulChangelogConsumer(storeName, null, valueClass, null);
   }
 
-  public <K, V> VeniceChangelogConsumer<K, V> getVersionSpecificChangelogConsumer(
-      String storeName,
-      int storeVersion,
-      boolean includeControlMessages) {
-    return getVersionSpecificChangelogConsumer(storeName, storeVersion, includeControlMessages, false);
-  }
-
   /**
    * Subscribes to a specific version of a Venice store. This is only intended for internal use.
    */
   public <K, V> VeniceChangelogConsumer<K, V> getVersionSpecificChangelogConsumer(
       String storeName,
       int storeVersion,
-      boolean includeControlMessages,
-      boolean deserializeReplicationMetadata) {
+      boolean includeControlMessages) {
     String consumerName = storeName + "v_" + storeVersion;
     return versionSpecificStoreClientMap.computeIfAbsent(consumerName, name -> {
       ChangelogClientConfig newStoreChangelogClientConfig =
           getNewStoreChangelogClientConfig(storeName).setStoreVersion(storeVersion)
               .setIsStateful(false)
               .setConsumerName(consumerName)
-              .setIncludeControlMessages(includeControlMessages)
-              .setDeserializeReplicationMetadata(deserializeReplicationMetadata);
+              .setIncludeControlMessages(includeControlMessages);
 
       return new VeniceChangelogConsumerDaVinciRecordTransformerImpl<K, V>(newStoreChangelogClientConfig, this);
     });
@@ -197,7 +188,7 @@ public class VeniceChangelogConsumerClientFactory {
    * Creates a version specific changelog consumer without control messages.
    */
   public <K, V> VeniceChangelogConsumer<K, V> getVersionSpecificChangelogConsumer(String storeName, int storeVersion) {
-    return getVersionSpecificChangelogConsumer(storeName, storeVersion, false, false);
+    return getVersionSpecificChangelogConsumer(storeName, storeVersion, false);
   }
 
   private ChangelogClientConfig getNewStoreChangelogClientConfig(String storeName) {
@@ -273,6 +264,8 @@ public class VeniceChangelogConsumerClientFactory {
     VeniceProperties properties = new VeniceProperties(changelogClientConfig.getConsumerProperties());
     D2Client d2Client = changelogClientConfig.getD2Client();
     boolean kmeEnabled = properties.getBoolean(ConfigKeys.KME_SCHEMA_READER_FOR_SCHEMA_EVOLUTION_ENABLED, true);
+    boolean producerTimestampFallbackEnabled =
+        properties.getBoolean(ConfigKeys.PUBSUB_PRODUCER_TIMESTAMP_FALLBACK_ENABLED, true);
 
     if (kmeEnabled && d2Client != null) {
       LOGGER.info("Creating KME reader backed PubSubMessageDeserializer");
@@ -285,7 +278,8 @@ public class VeniceChangelogConsumerClientFactory {
       return new PubSubMessageDeserializer(
           kafkaValueSerializer,
           new LandFillObjectPool<>(KafkaMessageEnvelope::new),
-          new LandFillObjectPool<>(KafkaMessageEnvelope::new));
+          new LandFillObjectPool<>(KafkaMessageEnvelope::new),
+          producerTimestampFallbackEnabled);
     }
 
     LOGGER.info(
@@ -293,7 +287,11 @@ public class VeniceChangelogConsumerClientFactory {
         kmeEnabled,
         d2Client != null);
     // Safe default when KME is disabled or D2 is unavailable.
-    return PubSubMessageDeserializer.createDefaultDeserializer();
+    return new PubSubMessageDeserializer(
+        new KafkaValueSerializer(),
+        new LandFillObjectPool<>(KafkaMessageEnvelope::new),
+        new LandFillObjectPool<>(KafkaMessageEnvelope::new),
+        producerTimestampFallbackEnabled);
   }
 
   private String getViewClass(String storeName, String viewName, D2ControllerClient d2ControllerClient, int retries) {
