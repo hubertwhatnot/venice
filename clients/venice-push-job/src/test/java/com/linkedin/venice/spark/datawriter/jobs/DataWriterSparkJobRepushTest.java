@@ -1,10 +1,13 @@
 package com.linkedin.venice.spark.datawriter.jobs;
 
+import static com.linkedin.venice.ConfigKeys.KAFKA_BOOTSTRAP_SERVERS;
+import static com.linkedin.venice.ConfigKeys.PUBSUB_BROKER_ADDRESS;
 import static com.linkedin.venice.spark.SparkConstants.RAW_PUBSUB_INPUT_TABLE_SCHEMA;
-import static com.linkedin.venice.vpj.VenicePushJobConstants.KAFKA_INPUT_BROKER_URL;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.KAFKA_INPUT_TOPIC;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.PARTITION_COUNT;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.TOPIC_PROP;
+import static com.linkedin.venice.vpj.VenicePushJobConstants.VENICE_PUSH_DESTINATION_PUBSUB_BROKER;
+import static com.linkedin.venice.vpj.VenicePushJobConstants.VENICE_REPUSH_SOURCE_PUBSUB_BROKER;
 import static org.testng.Assert.*;
 
 import com.linkedin.venice.compression.CompressionStrategy;
@@ -30,6 +33,7 @@ import org.apache.spark.api.java.function.MapPartitionsFunction;
 import org.apache.spark.broadcast.Broadcast;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.expressions.GenericRowWithSchema;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.Test;
@@ -74,10 +78,10 @@ public class DataWriterSparkJobRepushTest {
     PushJobSetting setting = new PushJobSetting();
     setting.isSourceKafka = true;
     setting.kafkaInputTopic = "test_store_v1";
-    setting.kafkaInputBrokerUrl = "localhost:9092";
+    setting.repushSourcePubsubBroker = "localhost:9092";
     setting.repushTTLEnabled = false;
     setting.topic = "test_store_v1";
-    setting.kafkaUrl = "localhost:9092";
+    setting.pushDestinationPubsubBroker = "localhost:9092";
     setting.partitionerClass = DefaultVenicePartitioner.class.getName();
     setting.partitionCount = 1;
 
@@ -118,10 +122,10 @@ public class DataWriterSparkJobRepushTest {
     PushJobSetting setting = new PushJobSetting();
     setting.isSourceKafka = true;
     setting.kafkaInputTopic = "test_store_v1";
-    setting.kafkaInputBrokerUrl = "localhost:9092";
+    setting.repushSourcePubsubBroker = "localhost:9092";
     setting.repushTTLEnabled = false;
     setting.topic = "test_store_v1";
-    setting.kafkaUrl = "localhost:9092";
+    setting.pushDestinationPubsubBroker = "localhost:9092";
     setting.partitionerClass = DefaultVenicePartitioner.class.getName();
     setting.partitionCount = 1;
 
@@ -185,10 +189,10 @@ public class DataWriterSparkJobRepushTest {
     PushJobSetting setting = new PushJobSetting();
     setting.isSourceKafka = true;
     setting.kafkaInputTopic = "test_store_v1";
-    setting.kafkaInputBrokerUrl = "localhost:9092";
+    setting.repushSourcePubsubBroker = "localhost:9092";
     setting.repushTTLEnabled = false;
     setting.topic = "test_store_v1";
-    setting.kafkaUrl = "localhost:9092";
+    setting.pushDestinationPubsubBroker = "localhost:9092";
     setting.partitionerClass = DefaultVenicePartitioner.class.getName();
     setting.partitionCount = 1;
 
@@ -253,13 +257,13 @@ public class DataWriterSparkJobRepushTest {
       PushJobSetting setting = new PushJobSetting();
       setting.isSourceKafka = true;
       setting.kafkaInputTopic = "test_store_v1";
-      setting.kafkaInputBrokerUrl = "localhost:9092";
+      setting.repushSourcePubsubBroker = "localhost:9092";
       setting.repushTTLEnabled = true; // TTL enabled
       setting.repushTTLStartTimeMs = ttlStartTime;
       setting.valueSchemaDir = valueSchemaTempDir.getAbsolutePath();
       setting.rmdSchemaDir = rmdSchemaTempDir.getAbsolutePath();
       setting.topic = "test_store_v1";
-      setting.kafkaUrl = "localhost:9092";
+      setting.pushDestinationPubsubBroker = "localhost:9092";
       setting.partitionerClass = DefaultVenicePartitioner.class.getName();
       setting.partitionCount = 1;
       setting.sourceKafkaInputVersionInfo = new VersionImpl("test_store", 1, "test-push-id");
@@ -310,10 +314,10 @@ public class DataWriterSparkJobRepushTest {
     PushJobSetting setting = new PushJobSetting();
     setting.isSourceKafka = true;
     setting.kafkaInputTopic = "test_store_v1";
-    setting.kafkaInputBrokerUrl = "localhost:9092";
+    setting.repushSourcePubsubBroker = "localhost:9092";
     setting.repushTTLEnabled = false;
     setting.topic = "test_store_v1";
-    setting.kafkaUrl = "localhost:9092";
+    setting.pushDestinationPubsubBroker = "localhost:9092";
     setting.partitionerClass = DefaultVenicePartitioner.class.getName();
     setting.partitionCount = 1;
     setting.sourceKafkaInputVersionInfo = new VersionImpl("test_store", 1, "test-push-id");
@@ -354,10 +358,10 @@ public class DataWriterSparkJobRepushTest {
     PushJobSetting setting = new PushJobSetting();
     setting.isSourceKafka = true;
     setting.kafkaInputTopic = "test_store_v1";
-    setting.kafkaInputBrokerUrl = "localhost:9092";
+    setting.repushSourcePubsubBroker = "localhost:9092";
     setting.repushTTLEnabled = false;
     setting.topic = "test_store_v1";
-    setting.kafkaUrl = "localhost:9092";
+    setting.pushDestinationPubsubBroker = "localhost:9092";
     setting.partitionerClass = DefaultVenicePartitioner.class.getName();
     setting.partitionCount = 1;
     setting.isSystemSchemaReaderEnabled = true;
@@ -391,13 +395,13 @@ public class DataWriterSparkJobRepushTest {
       PushJobSetting setting = new PushJobSetting();
       setting.isSourceKafka = true;
       setting.kafkaInputTopic = "test_store_v1";
-      setting.kafkaInputBrokerUrl = "localhost:9092";
+      setting.repushSourcePubsubBroker = "localhost:9092";
       setting.repushTTLEnabled = true;
       setting.repushTTLStartTimeMs = System.currentTimeMillis();
       setting.valueSchemaDir = valueSchemaTempDir.getAbsolutePath();
       setting.rmdSchemaDir = rmdSchemaTempDir.getAbsolutePath();
       setting.topic = "test_store_v1";
-      setting.kafkaUrl = "localhost:9092";
+      setting.pushDestinationPubsubBroker = "localhost:9092";
       setting.partitionerClass = DefaultVenicePartitioner.class.getName();
       setting.partitionCount = 1;
       setting.sourceKafkaInputVersionInfo = new VersionImpl("test_store", 1, "test-push-id");
@@ -436,11 +440,11 @@ public class DataWriterSparkJobRepushTest {
     PushJobSetting setting = new PushJobSetting();
     setting.isSourceKafka = true;
     setting.kafkaInputTopic = "test_store_v1";
-    setting.kafkaInputBrokerUrl = "localhost:9092";
+    setting.repushSourcePubsubBroker = "localhost:9092";
     setting.sourceVersionCompressionStrategy = CompressionStrategy.GZIP;
     setting.topicCompressionStrategy = CompressionStrategy.NO_OP;
     setting.topic = "test_store_v1";
-    setting.kafkaUrl = "localhost:9092";
+    setting.pushDestinationPubsubBroker = "localhost:9092";
     setting.partitionerClass = DefaultVenicePartitioner.class.getName();
     setting.partitionCount = 1;
     setting.sourceKafkaInputVersionInfo = new VersionImpl("test_store", 1, "test-push-id");
@@ -454,10 +458,147 @@ public class DataWriterSparkJobRepushTest {
     assertEquals(new String(capturedRecords.get(0).value), originalValue);
   }
 
+  /**
+   * Test that VALUE_SCHEMA_ID_PROP is set to the actual value schema ID (not -1) for KIF repush.
+   */
+  @Test
+  public void testKifRepushSetsValueSchemaIdFromPushJobSetting() {
+    String testName = "testKifRepushSetsValueSchemaIdFromPushJobSetting";
+
+    TestDataWriterSparkJob job = new TestDataWriterSparkJob(testName);
+    currentTestJob = job;
+
+    Properties props = createDefaultTestProperties();
+
+    PushJobSetting setting = new PushJobSetting();
+    setting.isSourceKafka = true;
+    setting.kafkaInputTopic = "test_store_v1";
+    setting.repushSourcePubsubBroker = "localhost:9092";
+    setting.repushTTLEnabled = false;
+    setting.topic = "test_store_v1";
+    setting.pushDestinationPubsubBroker = "localhost:9092";
+    setting.partitionerClass = DefaultVenicePartitioner.class.getName();
+    setting.partitionCount = 1;
+    setting.valueSchemaId = 3; // Simulates schema ID retrieved from controller
+    setting.sourceKafkaInputVersionInfo = new VersionImpl("test_store", 1, "test-push-id");
+
+    job.configure(new VeniceProperties(props), setting);
+
+    // Verify VALUE_SCHEMA_ID_PROP is set to the actual schema ID, not -1
+    String valueSchemaIdStr = job.getSparkSession().conf().get("value.schema.id");
+    assertEquals(
+        valueSchemaIdStr,
+        "3",
+        "VALUE_SCHEMA_ID_PROP should be set to pushJobSetting.valueSchemaId for KIF repush");
+  }
+
+  /**
+   * Verify that all job properties (including xc.*, pubsub.*, etc.) are forwarded to the
+   * DataFrameReader, matching MR behavior where KafkaInputUtils.getConsumerProperties() copies
+   * ALL JobConf properties to the PubSub consumer.
+   */
+  @Test
+  public void testJobPropertiesForwardedToDataFrameReader() {
+    String testName = "testJobPropertiesForwardedToDataFrameReader";
+
+    // Uses ConfigTestSparkJob pattern: calls super.getKafkaInputDataFrame() which runs
+    // the real production code (including the bulk forwarding loop), catches the expected
+    // Kafka connection failure, and returns mock data. This ensures the test exercises
+    // the actual DataWriterSparkJob.getKafkaInputDataFrame() method.
+    ConfigTestSparkJob job = new ConfigTestSparkJob();
+    currentTestJob = job;
+
+    Properties props = createDefaultTestProperties();
+    // Simulate xc.* cross-colo TLS properties that come from the DAG config
+    props.setProperty("xc.tls.key.store.type", "PKCS12");
+    props.setProperty("xc.pubsub.broker.url.to.region.name.map", "broker1@region1,broker2@region2");
+    // Simulate pubsub.* properties
+    props.setProperty("pubsub.some.client.config", "test-value");
+    // Dynamic pass-through prefix list (same as production voldemort-build-and-push config)
+    props.setProperty("pass.through.config.prefixes.list", "pubsub.,xc.");
+
+    PushJobSetting setting = new PushJobSetting();
+    setting.isSourceKafka = true;
+    setting.kafkaInputTopic = "test_store_v1";
+    setting.repushSourcePubsubBroker = "localhost:9092";
+    setting.repushTTLEnabled = false;
+    setting.topic = "test_store_v1";
+    setting.pushDestinationPubsubBroker = "localhost:9092";
+    setting.partitionerClass = DefaultVenicePartitioner.class.getName();
+    setting.partitionCount = 1;
+    setting.sourceKafkaInputVersionInfo = new VersionImpl("test_store", 1, "test-push-id");
+
+    job.configure(new VeniceProperties(props), setting);
+    job.getKafkaInputDataFrame();
+
+    SparkSession spark = job.getSparkSession();
+    assertEquals(spark.conf().get("xc.tls.key.store.type"), "PKCS12", "xc.tls.* should be forwarded");
+    assertEquals(
+        spark.conf().get("xc.pubsub.broker.url.to.region.name.map"),
+        "broker1@region1,broker2@region2",
+        "xc.pubsub.* should be forwarded");
+    assertEquals(spark.conf().get("pubsub.some.client.config"), "test-value", "pubsub.* should be forwarded");
+    assertEquals(spark.conf().get("kafka.input.topic"), "test_store_v1", "kafka.input.topic should be forwarded");
+    assertEquals(
+        spark.conf().get("venice.repush.source.pubsub.broker"),
+        "localhost:9092",
+        "venice.repush.source.pubsub.broker should be forwarded");
+  }
+
+  /**
+   * Verify that in a cross-fabric repush scenario, PUBSUB_BROKER_ADDRESS and KAFKA_BOOTSTRAP_SERVERS
+   * are absent from the SparkSession config, and the purpose-built keys
+   * VENICE_PUSH_DESTINATION_PUBSUB_BROKER and VENICE_REPUSH_SOURCE_PUBSUB_BROKER are set correctly.
+   */
+  @Test
+  public void testCrossFabricRepushBrokerIsolation() {
+    String testName = "testCrossFabricRepushBrokerIsolation";
+
+    TestDataWriterSparkJob job = new TestDataWriterSparkJob(testName);
+    currentTestJob = job;
+
+    Properties props = createDefaultTestProperties();
+
+    PushJobSetting setting = new PushJobSetting();
+    setting.isSourceKafka = true;
+    setting.kafkaInputTopic = "test_store_v1";
+    setting.repushSourcePubsubBroker = "dc1-kafka:9092"; /* source/input broker */
+    setting.repushTTLEnabled = false;
+    setting.topic = "test_store_v2";
+    setting.pushDestinationPubsubBroker = "dc0-kafka:9092"; /* destination broker (NR source) */
+    setting.partitionerClass = DefaultVenicePartitioner.class.getName();
+    setting.partitionCount = 1;
+    setting.sourceKafkaInputVersionInfo = new VersionImpl("test_store", 1, "test-push-id");
+
+    job.configure(new VeniceProperties(props), setting);
+
+    SparkSession spark = job.getSparkSession();
+
+    /* Assert purpose-built keys are set correctly */
+    assertEquals(
+        spark.conf().get(VENICE_PUSH_DESTINATION_PUBSUB_BROKER),
+        "dc0-kafka:9092",
+        "Destination broker should be dc0-kafka:9092");
+    assertEquals(
+        spark.conf().get(VENICE_REPUSH_SOURCE_PUBSUB_BROKER),
+        "dc1-kafka:9092",
+        "Source broker should be dc1-kafka:9092");
+
+    /* Assert PUBSUB_BROKER_ADDRESS is absent from SparkSession config */
+    assertTrue(
+        spark.conf().getOption(PUBSUB_BROKER_ADDRESS).isEmpty(),
+        "PUBSUB_BROKER_ADDRESS should NOT be present in SparkSession config");
+
+    /* Assert KAFKA_BOOTSTRAP_SERVERS is absent from SparkSession config */
+    assertTrue(
+        spark.conf().getOption(KAFKA_BOOTSTRAP_SERVERS).isEmpty(),
+        "KAFKA_BOOTSTRAP_SERVERS should NOT be present in SparkSession config");
+  }
+
   private Properties createDefaultTestProperties() {
     Properties props = new Properties();
     props.setProperty(KAFKA_INPUT_TOPIC, "test_store_v1");
-    props.setProperty(KAFKA_INPUT_BROKER_URL, "localhost:9092");
+    props.setProperty(VENICE_REPUSH_SOURCE_PUBSUB_BROKER, "localhost:9092");
     props.setProperty(TOPIC_PROP, "test_store_v1");
     props.setProperty(PARTITION_COUNT, "1");
     // Configure Venice writer properties to avoid validation errors
@@ -636,6 +777,21 @@ public class DataWriterSparkJobRepushTest {
           createPutRow("key3", "value3", 400L));
 
       return getSparkSession().createDataFrame(testData, RAW_PUBSUB_INPUT_TABLE_SCHEMA);
+    }
+  }
+
+  private static class ConfigTestSparkJob extends DataWriterSparkJob {
+    @Override
+    public Dataset<Row> getKafkaInputDataFrame() {
+      try {
+        return super.getKafkaInputDataFrame();
+      } catch (Exception e) {
+        List<Row> emptyRows = Arrays.asList(
+            new GenericRowWithSchema(
+                new Object[] { "region1", 0, 0L, 0, 1, new byte[0], new byte[0], 0, new byte[0], null },
+                RAW_PUBSUB_INPUT_TABLE_SCHEMA));
+        return getSparkSession().createDataFrame(emptyRows, RAW_PUBSUB_INPUT_TABLE_SCHEMA);
+      }
     }
   }
 

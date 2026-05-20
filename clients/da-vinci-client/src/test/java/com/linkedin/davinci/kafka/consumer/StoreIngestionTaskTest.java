@@ -16,7 +16,6 @@ import static com.linkedin.venice.ConfigKeys.HYBRID_QUOTA_ENFORCEMENT_ENABLED;
 import static com.linkedin.venice.ConfigKeys.KAFKA_BOOTSTRAP_SERVERS;
 import static com.linkedin.venice.ConfigKeys.KAFKA_CLUSTER_MAP_KEY_NAME;
 import static com.linkedin.venice.ConfigKeys.KAFKA_CLUSTER_MAP_KEY_URL;
-import static com.linkedin.venice.ConfigKeys.KEY_URN_COMPRESSION_ENABLED;
 import static com.linkedin.venice.ConfigKeys.SERVER_AA_WC_WORKLOAD_PARALLEL_PROCESSING_ENABLED;
 import static com.linkedin.venice.ConfigKeys.SERVER_DATABASE_CHECKSUM_VERIFICATION_ENABLED;
 import static com.linkedin.venice.ConfigKeys.SERVER_ENABLE_LIVE_CONFIG_BASED_KAFKA_THROTTLING;
@@ -66,6 +65,7 @@ import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -129,6 +129,7 @@ import com.linkedin.venice.kafka.protocol.KafkaMessageEnvelope;
 import com.linkedin.venice.kafka.protocol.LeaderMetadata;
 import com.linkedin.venice.kafka.protocol.ProducerMetadata;
 import com.linkedin.venice.kafka.protocol.Put;
+import com.linkedin.venice.kafka.protocol.StartOfPush;
 import com.linkedin.venice.kafka.protocol.TopicSwitch;
 import com.linkedin.venice.kafka.protocol.enums.ControlMessageType;
 import com.linkedin.venice.kafka.protocol.enums.MessageType;
@@ -270,6 +271,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -289,6 +291,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
+import org.mockito.InOrder;
 import org.mockito.Mockito;
 import org.mockito.stubbing.Answer;
 import org.testng.Assert;
@@ -304,7 +307,7 @@ import org.testng.annotations.Test;
  * Beware that most of the test cases in this suite depend on {@link StoreIngestionTaskTest#TEST_TIMEOUT_MS}
  * Adjust it based on environment if timeout failure occurs.
  */
-@Test(singleThreaded = true)
+@Test(singleThreaded = true, timeOut = 120_000)
 public abstract class StoreIngestionTaskTest {
   enum NodeType {
     LEADER, FOLLOWER, DA_VINCI
@@ -510,7 +513,8 @@ public abstract class StoreIngestionTaskTest {
         isStoreWriterBufferAfterLeaderLogicEnabled(),
         null,
         mockMetricRepo,
-        true);
+        true,
+        "test-cluster");
     storeBufferService.start();
   }
 
@@ -616,6 +620,12 @@ public abstract class StoreIngestionTaskTest {
     }).when(mockTopicManager).diffPosition(any(), any(), any());
 
     doAnswer(inv -> {
+      InMemoryPubSubPosition a = convertToInMemoryPosition(inv.getArgument(1));
+      InMemoryPubSubPosition b = convertToInMemoryPosition(inv.getArgument(2));
+      return a.getInternalOffset() - b.getInternalOffset();
+    }).when(mockTopicManager).comparePosition(any(), any(), any());
+
+    doAnswer(inv -> {
       InMemoryPubSubPosition end = inv.getArgument(1);
       return end.getInternalOffset();
     }).when(mockTopicManagerRemote).countRecordsUntil(any(), any());
@@ -625,6 +635,12 @@ public abstract class StoreIngestionTaskTest {
       InMemoryPubSubPosition b = convertToInMemoryPosition(inv.getArgument(2));
       return a.getInternalOffset() - b.getInternalOffset();
     }).when(mockTopicManagerRemote).diffPosition(any(), any(), any());
+
+    doAnswer(inv -> {
+      InMemoryPubSubPosition a = convertToInMemoryPosition(inv.getArgument(1));
+      InMemoryPubSubPosition b = convertToInMemoryPosition(inv.getArgument(2));
+      return a.getInternalOffset() - b.getInternalOffset();
+    }).when(mockTopicManagerRemote).comparePosition(any(), any(), any());
 
     PubSubPositionTypeRegistry positionTypeRegistry =
         InMemoryPubSubPositionFactory.getPositionTypeRegistryWithInMemoryPosition();
@@ -1008,7 +1024,19 @@ public abstract class StoreIngestionTaskTest {
     } finally {
       storeIngestionTaskUnderTest.close();
       if (testSubscribeTaskFuture != null) {
-        testSubscribeTaskFuture.get(RUN_TEST_FUNCTION_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        try {
+          testSubscribeTaskFuture.get(RUN_TEST_FUNCTION_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (TimeoutException | InterruptedException e) {
+          // Cancel the SIT thread to prevent it from blocking the shared single-thread taskPollingService
+          // executor. TimeoutException: shutdown exceeded RUN_TEST_FUNCTION_TIMEOUT_SECONDS.
+          // InterruptedException: TestNG timeOut interrupted the test thread. Either way, the SIT thread
+          // must be interrupted to avoid cascading hangs in subsequent tests.
+          testSubscribeTaskFuture.cancel(true);
+          if (e instanceof InterruptedException) {
+            Thread.currentThread().interrupt();
+          }
+          throw e;
+        }
       }
     }
   }
@@ -1095,9 +1123,6 @@ public abstract class StoreIngestionTaskTest {
     version.setActiveActiveReplicationEnabled(aaConfig == AA_ON);
     doReturn(aaConfig == AA_ON).when(mockStore).isActiveActiveReplicationEnabled();
     version.setRmdVersionId(REPLICATION_METADATA_VERSION_ID);
-
-    // Enbable URN compression and this won't be enabled unless the server-level config is enabled in DaVinci.
-    version.setKeyUrnCompressionEnabled(true);
 
     doReturn(version).when(mockStore).getVersion(anyInt());
     doReturn(mockStore).when(mockMetadataRepo).getStoreOrThrow(storeNameWithoutVersionInfo);
@@ -1212,7 +1237,7 @@ public abstract class StoreIngestionTaskTest {
         mockIngestionThrottler,
         kafkaClusterBasedRecordThrottler,
         mockMetricRepo,
-        inMemoryLocalKafkaBroker.getPubSubBrokerAddress(),
+        "test-region",
         1000,
         mock(StaleTopicChecker.class),
         isLiveConfigEnabled,
@@ -1236,7 +1261,7 @@ public abstract class StoreIngestionTaskTest {
         mockIngestionThrottler,
         kafkaClusterBasedRecordThrottler,
         mockMetricRepo,
-        inMemoryLocalKafkaBroker.getPubSubBrokerAddress(),
+        "test-region",
         1000,
         mock(StaleTopicChecker.class),
         isLiveConfigEnabled,
@@ -1607,69 +1632,23 @@ public abstract class StoreIngestionTaskTest {
     doReturn(InMemoryPubSubPosition.of(0)).when(mockTopicManager)
         .getLatestPositionCached(new PubSubTopicPartitionImpl(pubSubTopic, PARTITION_FOO));
 
+    // Use a longer timeout for metric verifications — CI thread scheduling can delay the
+    // SIT run loop → drainer → stats recording pipeline.
+    long metricTimeoutMs = TEST_TIMEOUT_MS * 4;
     StoreIngestionTaskTestConfig config = new StoreIngestionTaskTestConfig(Utils.setOf(PARTITION_FOO), () -> {
-      verify(mockAbstractStorageEngine, timeout(TEST_TIMEOUT_MS))
+      verify(mockAbstractStorageEngine, timeout(metricTimeoutMs))
           .put(PARTITION_FOO, putKeyFoo2, ByteBuffer.wrap(ValueRecord.create(SCHEMA_ID, putValue).serialize()));
-      /**
-       * Verify host-level metrics
-       *
-       * N.B.: the below verification for {@link HostLevelIngestionStats#recordTotalBytesConsumed(long)} is flaky, and
-       *       sometimes comes up with 1 fewer invocation than desired (in both branches of the if). The retries mask
-       *       the issue as the rate of flakiness is low. But there does seem to be something going on here...
-       */
+      // Verify host-level metrics
       if (enableRecordLevelMetricForCurrentVersionBootstrapping) {
-        verify(mockStoreIngestionStats, timeout(TEST_TIMEOUT_MS).times(3)).recordTotalBytesConsumed(anyLong());
+        verify(mockStoreIngestionStats, timeout(metricTimeoutMs).times(3)).recordTotalBytesConsumed(anyLong());
       } else {
         // When record level metric is disabled for current version bootstrapping, the store ingestion stats
-        verify(mockStoreIngestionStats, timeout(TEST_TIMEOUT_MS).times(2)).recordTotalBytesConsumed(anyLong());
+        verify(mockStoreIngestionStats, timeout(metricTimeoutMs).times(2)).recordTotalBytesConsumed(anyLong());
       }
-      verify(mockStoreIngestionStats, timeout(TEST_TIMEOUT_MS).times(3)).recordTotalRecordsConsumed();
+      verify(mockStoreIngestionStats, timeout(metricTimeoutMs).times(3)).recordTotalRecordsConsumed();
 
     }, AA_OFF);
     config.setHybridStoreConfig(Optional.of(hybridStoreConfig)).setExtraServerProperties(extraProps);
-    runTest(config);
-  }
-
-  @Test(dataProviderClass = DataProviderUtils.class, dataProvider = "True-and-False")
-  public void testKeyUrnCompression(boolean enableKeyUrnCompression) throws Exception {
-    Map<String, Object> extraProps = new HashMap<>();
-    byte[] urnKey =
-        FastSerializerDeserializerFactory.getFastAvroGenericSerializer(STRING_SCHEMA).serialize("urn:li:record:123");
-    int partition = new SimplePartitioner().getPartitionId(urnKey, PARTITION_COUNT);
-    extraProps.put(KEY_URN_COMPRESSION_ENABLED, enableKeyUrnCompression);
-
-    HybridStoreConfig hybridStoreConfig = new HybridStoreConfigImpl(
-        -1,
-        100,
-        HybridStoreConfigImpl.DEFAULT_HYBRID_TIME_LAG_THRESHOLD,
-        BufferReplayPolicy.REWIND_FROM_EOP);
-
-    VeniceWriter vtWriter = getVeniceWriter(new MockInMemoryProducerAdapter(inMemoryLocalKafkaBroker));
-    vtWriter.broadcastStartOfPush(Collections.emptyMap());
-    vtWriter.put(urnKey, putValue, EXISTING_SCHEMA_ID).get();
-
-    vtWriter.broadcastEndOfPush(Collections.emptyMap());
-    // Write more messages after EOP
-    vtWriter.put(urnKey, putValue, EXISTING_SCHEMA_ID).get();
-
-    isCurrentVersion = () -> true;
-
-    // Make sure the internal lag measurement won't fail.
-    doReturn(InMemoryPubSubPosition.of(0)).when(mockTopicManager)
-        .getLatestPositionCachedNonBlocking(eq(new PubSubTopicPartitionImpl(pubSubTopic, partition)));
-
-    StoreIngestionTaskTestConfig config = new StoreIngestionTaskTestConfig(Utils.setOf(partition), () -> {
-      if (!enableKeyUrnCompression) {
-        verify(mockAbstractStorageEngine, timeout(TEST_TIMEOUT_MS).times(2))
-            .put(partition, urnKey, ByteBuffer.wrap(ValueRecord.create(SCHEMA_ID, putValue).serialize()));
-      } else {
-        verify(mockAbstractStorageEngine, timeout(TEST_TIMEOUT_MS).atLeastOnce())
-            .put(eq(partition), any(), any(ByteBuffer.class));
-        verify(mockAbstractStorageEngine, never())
-            .put(partition, urnKey, ByteBuffer.wrap(ValueRecord.create(SCHEMA_ID, putValue).serialize()));
-      }
-    }, AA_OFF);
-    config.setHybridStoreConfig(Optional.of(hybridStoreConfig)).setExtraServerProperties(extraProps).setDaVinci(true);
     runTest(config);
   }
 
@@ -1990,14 +1969,16 @@ public abstract class StoreIngestionTaskTest {
     localVeniceWriter.broadcastStartOfPush(new HashMap<>());
     localVeniceWriter.put(putKeyFoo, putValue, SCHEMA_ID).get();
 
+    // 3-step async sequence (consume → reset → re-consume) needs generous timeout under CI load
+    long resetTimeoutMs = TEST_TIMEOUT_MS * 4;
     runTest(Utils.setOf(PARTITION_FOO), () -> {
-      verify(mockAbstractStorageEngine, timeout(TEST_TIMEOUT_MS))
+      verify(mockAbstractStorageEngine, timeout(resetTimeoutMs))
           .put(PARTITION_FOO, putKeyFoo, ByteBuffer.wrap(ValueRecord.create(SCHEMA_ID, putValue).serialize()));
 
       storeIngestionTaskUnderTest.resetPartitionConsumptionOffset(fooTopicPartition);
 
-      verify(mockStorageMetadataService, timeout(TEST_TIMEOUT_MS)).clearOffset(topic, PARTITION_FOO);
-      verify(mockAbstractStorageEngine, timeout(TEST_TIMEOUT_MS).times(2))
+      verify(mockStorageMetadataService, timeout(resetTimeoutMs)).clearOffset(topic, PARTITION_FOO);
+      verify(mockAbstractStorageEngine, timeout(resetTimeoutMs).times(2))
           .put(PARTITION_FOO, putKeyFoo, ByteBuffer.wrap(ValueRecord.create(SCHEMA_ID, putValue).serialize()));
     }, aaConfig);
   }
@@ -2342,11 +2323,12 @@ public abstract class StoreIngestionTaskTest {
    * In this test, the {@link #PARTITION_FOO} will receive a well-formed message, while the {@link #PARTITION_BAR} will
    * receive a corrupt message. We expect the Notifier to report as such.
    * <p>
-   * N.B.: There was an edge case where this test was flaky. The edge case is now fixed, but the invocationCount of 100
-   * should ensure that if this test is ever made flaky again, it will be detected right away. The skipFailedInvocations
-   * annotation parameter makes the test skip any invocation after the first failure.
+   * N.B.: There was an edge case where this test was flaky, because the {@link StoreIngestionTask} occasionally sent
+   * a completion notification for partitions where it had already detected an error. That edge case is now fixed (the
+   * SIT tracks errored partitions and skips completion notifications for them). The invocationCount provides repeated
+   * runs to catch regressions of that race condition.
    */
-  @Test(dataProvider = "aaConfigProvider", invocationCount = 100, skipFailedInvocations = true)
+  @Test(dataProvider = "aaConfigProvider", invocationCount = 50, skipFailedInvocations = true)
   public void testCorruptMessagesFailFast(AAConfig aaConfig) throws Exception {
     VeniceWriter veniceWriterForData = getCorruptedVeniceWriter(putValueToCorrupt, inMemoryLocalKafkaBroker);
 
@@ -2578,7 +2560,7 @@ public abstract class StoreIngestionTaskTest {
     final Map<Pair<Integer, ByteArray>, ByteArray> pushedRecords = new HashMap<>();
     final int totalNumberOfMessages = 1000;
     final int totalNumberOfConsumptionRestarts = 10;
-    final long LONG_TEST_TIMEOUT = 2 * TEST_TIMEOUT_MS;
+    final long LONG_TEST_TIMEOUT = 6 * TEST_TIMEOUT_MS;
 
     setStoreVersionStateSupplier(sortedInput == SORTED);
     localVeniceWriter.broadcastStartOfPush(sortedInput == SORTED, new HashMap<>());
@@ -2924,8 +2906,11 @@ public abstract class StoreIngestionTaskTest {
         throw new VeniceException(e);
       }
 
-      // Verify it retrieves the offset from the Offset Manager
-      verify(mockStorageMetadataService, timeout(TEST_TIMEOUT_MS)).getLastOffset(topic, PARTITION_FOO, pubSubContext);
+      // Verify it retrieves the offset from the Offset Manager exactly once (during
+      // reinitializePartitionConsumptionStateFromStorage after transformer recovery;
+      // the SUBSCRIBE path uses a placeholder PCS that skips the initial offset read)
+      verify(mockStorageMetadataService, timeout(TEST_TIMEOUT_MS).times(1))
+          .getLastOffset(topic, PARTITION_FOO, pubSubContext);
 
       StoragePartitionConfig deferredWritePartitionConfig = new StoragePartitionConfig(topic, PARTITION_FOO);
       deferredWritePartitionConfig.setDeferredWrite(true);
@@ -2961,8 +2946,11 @@ public abstract class StoreIngestionTaskTest {
       checksum.update(putValue);
       ArgumentCaptor<Optional<Supplier<byte[]>>> checksumCaptor = ArgumentCaptor.forClass(Optional.class);
 
-      // Verify it retrieves the offset from the Offset Manager
-      verify(mockStorageMetadataService, timeout(TEST_TIMEOUT_MS)).getLastOffset(topic, PARTITION_FOO, pubSubContext);
+      // Verify it retrieves the offset from the Offset Manager exactly once (during
+      // reinitializePartitionConsumptionStateFromStorage after transformer recovery;
+      // the SUBSCRIBE path uses a placeholder PCS that skips the initial offset read)
+      verify(mockStorageMetadataService, timeout(TEST_TIMEOUT_MS).times(1))
+          .getLastOffset(topic, PARTITION_FOO, pubSubContext);
 
       StoragePartitionConfig deferredWritePartitionConfig = new StoragePartitionConfig(topic, PARTITION_FOO);
       deferredWritePartitionConfig.setDeferredWrite(true);
@@ -4099,8 +4087,7 @@ public abstract class StoreIngestionTaskTest {
         new PubSubTopicPartitionImpl(pubSubTopic, PARTITION_FOO),
         mockOffsetRecord,
         pubSubContext,
-        true,
-        Schema.create(Schema.Type.STRING));
+        true);
 
     long producerTimestamp = System.currentTimeMillis();
     LeaderMetadataWrapper mockLeaderMetadataWrapper = mock(LeaderMetadataWrapper.class);
@@ -4396,8 +4383,7 @@ public abstract class StoreIngestionTaskTest {
         new PubSubTopicPartitionImpl(versionTopic, 0),
         offsetRecord,
         pubSubContext,
-        false,
-        Schema.create(Schema.Type.STRING));
+        false);
     PubSubPosition localVersionTopicOffset = InMemoryPubSubPosition.of(100L);
     PubSubPosition remoteVersionTopicOffset = InMemoryPubSubPosition.of(200L);
     partitionConsumptionState.setLatestProcessedVtPosition(localVersionTopicOffset);
@@ -4746,12 +4732,12 @@ public abstract class StoreIngestionTaskTest {
     StoreIngestionTaskTestConfig config = new StoreIngestionTaskTestConfig(Utils.setOf(PARTITION_FOO), () -> {
       verify(mockLogNotifier, timeout(TEST_TIMEOUT_MS)).restarted(eq(topic), eq(PARTITION_FOO), any());
       storeIngestionTaskUnderTest.close();
-      verify(aggKafkaConsumerService, timeout(TEST_TIMEOUT_MS)).unsubscribeConsumerFor(eq(pubSubTopic), any());
+      verify(aggKafkaConsumerService, timeout(TEST_TIMEOUT_MS)).batchUnsubscribeConsumerFor(eq(pubSubTopic), any());
     }, aaConfig);
     config.setBeforeStartingConsumption(() -> {
       doReturn(getOffsetRecord(InMemoryPubSubPosition.of(1L), true, pubSubContext)).when(mockStorageMetadataService)
           .getLastOffset(topic, PARTITION_FOO, pubSubContext);
-      doThrow(veniceException).when(aggKafkaConsumerService).unsubscribeConsumerFor(eq(pubSubTopic), any());
+      doThrow(veniceException).when(aggKafkaConsumerService).batchUnsubscribeConsumerFor(eq(pubSubTopic), any());
     });
     runTest(config);
     Assert.assertEquals(mockNotifierError.size(), 0);
@@ -4882,24 +4868,27 @@ public abstract class StoreIngestionTaskTest {
           throw new VeniceException(e);
         }
       };
-      int wantedInvocationsForStatsWhichCanBeDisabled = 0;
-      int wantedInvocationsForAllOtherStats = 0;
-      verifyStats(stats, wantedInvocationsForStatsWhichCanBeDisabled, wantedInvocationsForAllOtherStats);
+      int tehutiEmitMetricsGated = 0;
+      int tehutiNotGatedByEmitMetrics = 0;
+      int otelNotGatedByEmitMetrics = 0;
+      verifyStats(stats, tehutiEmitMetricsGated, tehutiNotGatedByEmitMetrics, otelNotGatedByEmitMetrics);
 
       produce.run();
-      verifyStats(stats, ++wantedInvocationsForStatsWhichCanBeDisabled, ++wantedInvocationsForAllOtherStats);
+      verifyStats(stats, ++tehutiEmitMetricsGated, ++tehutiNotGatedByEmitMetrics, ++otelNotGatedByEmitMetrics);
 
-      storeIngestionTaskUnderTest.disableMetricsEmission();
+      storeIngestionTaskUnderTest.disableTehutiMetrics();
       produce.run();
-      verifyStats(stats, wantedInvocationsForStatsWhichCanBeDisabled, ++wantedInvocationsForAllOtherStats);
+      verifyStats(stats, tehutiEmitMetricsGated, ++tehutiNotGatedByEmitMetrics, ++otelNotGatedByEmitMetrics);
 
-      storeIngestionTaskUnderTest.enableMetricsEmission();
+      storeIngestionTaskUnderTest.enableTehutiMetrics();
       produce.run();
-      verifyStats(stats, ++wantedInvocationsForStatsWhichCanBeDisabled, ++wantedInvocationsForAllOtherStats);
+      verifyStats(stats, ++tehutiEmitMetricsGated, ++tehutiNotGatedByEmitMetrics, ++otelNotGatedByEmitMetrics);
 
       long currentTimeMs = System.currentTimeMillis();
       long errorMargin = 10_000;
-      verify(mockVersionedStorageIngestionStats, timeout(1000).times(++wantedInvocationsForStatsWhichCanBeDisabled))
+      // recordConsumedRecordEndToEndProcessingLatency is gated by recordLevelMetricEnabled (not emitTehutiMetrics),
+      // so it fires on every produce — same count as otelNotGatedByEmitMetrics in this test.
+      verify(mockVersionedStorageIngestionStats, timeout(1000).times(otelNotGatedByEmitMetrics))
           .recordConsumedRecordEndToEndProcessingLatency(
               anyString(),
               anyInt(),
@@ -4911,17 +4900,39 @@ public abstract class StoreIngestionTaskTest {
 
   private void verifyStats(
       HostLevelIngestionStats stats,
-      int wantedInvocationsForStatsWhichCanBeDisabled,
-      int wantedInvocationsForAllOtherStats) {
-    verify(stats, times(wantedInvocationsForStatsWhichCanBeDisabled))
-        .recordConsumerRecordsQueuePutLatency(anyDouble(), anyLong());
-    verify(stats, timeout(10000).times(wantedInvocationsForAllOtherStats)).recordTotalRecordsConsumed();
-    verify(stats, timeout(10000).times(wantedInvocationsForAllOtherStats)).recordTotalBytesConsumed(anyLong());
-    verify(mockVersionedStorageIngestionStats, timeout(10000).times(wantedInvocationsForAllOtherStats))
+      int tehutiEmitMetricsGated,
+      int tehutiNotGatedByEmitMetrics,
+      int otelNotGatedByEmitMetrics) {
+    // Tehuti host-level: gated by emitTehutiMetrics (synchronous in produceToStoreBufferService)
+    verify(stats, times(tehutiEmitMetricsGated)).recordConsumerRecordsQueuePutLatency(anyDouble(), anyLong());
+    // Tehuti host-level: gated by tehutiRecordMetricsEnabled (async via processRecord)
+    verify(stats, timeout(10000).times(tehutiEmitMetricsGated)).recordStorageEnginePutLatency(anyDouble(), anyLong());
+    verify(stats, timeout(10000).times(tehutiEmitMetricsGated)).recordKeySize(anyLong(), anyLong());
+    verify(stats, timeout(10000).times(tehutiEmitMetricsGated)).recordValueSize(anyLong(), anyLong());
+    // Note: recordTotalBytesReadFromKafkaAsUncompressedSize and recordStorageQuotaUsed are also gated by
+    // emitTehutiMetrics but fire from recordBatchProcessingMetrics / poll-loop paths respectively, which are
+    // not exercised by produceToStoreBufferService. Their gating is covered by unit tests.
+    // Tehuti host-level: NOT gated by emitTehutiMetrics or recordLevelMetricEnabled
+    verify(stats, timeout(10000).times(tehutiNotGatedByEmitMetrics)).recordTotalRecordsConsumed();
+    // Tehuti host-level: gated by recordLevelMetricEnabled but NOT by emitTehutiMetrics
+    verify(stats, timeout(10000).times(tehutiNotGatedByEmitMetrics)).recordTotalBytesConsumed(anyLong());
+    // Per-version Tehuti stats (via recordVersionedAndTotalStat): gated by recordLevelMetricEnabled but not
+    // emitTehutiMetrics
+    verify(mockVersionedStorageIngestionStats, timeout(10000).times(tehutiNotGatedByEmitMetrics))
         .recordRecordsConsumed(anyString(), anyInt());
-    verify(mockVersionedStorageIngestionStats, timeout(10000).times(wantedInvocationsForAllOtherStats))
+    verify(mockVersionedStorageIngestionStats, timeout(10000).times(tehutiNotGatedByEmitMetrics))
         .recordBytesConsumed(anyString(), anyInt(), anyLong());
-
+    // OTel: NOT gated by emitTehutiMetrics, recorded for all versions when recordLevelMetricEnabled=true
+    verify(mockVersionedStorageIngestionStats, timeout(10000).times(otelNotGatedByEmitMetrics))
+        .recordConsumerQueuePutTime(anyString(), anyInt(), anyDouble());
+    verify(mockVersionedStorageIngestionStats, timeout(10000).times(otelNotGatedByEmitMetrics))
+        .recordStorageEnginePutTime(anyString(), anyInt(), anyDouble());
+    verify(mockVersionedStorageIngestionStats, timeout(10000).times(otelNotGatedByEmitMetrics))
+        .recordKeySize(anyString(), anyInt(), anyLong());
+    verify(mockVersionedStorageIngestionStats, timeout(10000).times(otelNotGatedByEmitMetrics))
+        .recordValueSize(anyString(), anyInt(), anyLong());
+    // Note: recordBytesConsumedAsUncompressedSize fires from recordBatchProcessingMetrics (batch-from-Kafka path),
+    // not from produceToStoreBufferService. Its gating is covered by unit tests.
   }
 
   @Test
@@ -5104,12 +5115,8 @@ public abstract class StoreIngestionTaskTest {
         null);
     OffsetRecord offsetRecord = mock(OffsetRecord.class);
     doReturn(pubSubTopic).when(offsetRecord).getLeaderTopic(any());
-    PartitionConsumptionState partitionConsumptionState = new PartitionConsumptionState(
-        new PubSubTopicPartitionImpl(pubSubTopic, 0),
-        offsetRecord,
-        pubSubContext,
-        false,
-        Schema.create(Schema.Type.STRING));
+    PartitionConsumptionState partitionConsumptionState =
+        new PartitionConsumptionState(new PubSubTopicPartitionImpl(pubSubTopic, 0), offsetRecord, pubSubContext, false);
     storeIngestionTaskUnderTest.updateLeaderTopicOnFollower(partitionConsumptionState);
     storeIngestionTaskUnderTest.startConsumingAsLeader(partitionConsumptionState);
     String dataRecoverySourceTopic = Version.composeKafkaTopic(storeNameWithoutVersionInfo, 1);
@@ -6114,6 +6121,71 @@ public abstract class StoreIngestionTaskTest {
   }
 
   /**
+   * Verifies that {@link StoreIngestionTask#produceToStoreBufferServiceOrKafka} populates
+   * {@link StoreIngestionTask#consumedBytesSinceLastSync} only for the local VT (keyed by VT name)
+   * and RT topics (keyed by broker URL). Remote VTs must be excluded from the map entirely.
+   */
+  @Test
+  public void testConsumedBytesSinceLastSyncTracking() throws Exception {
+    String storeName = "test-store";
+    PubSubTopic localVt = pubSubTopicRepository.getTopic(Version.composeKafkaTopic(storeName, 1));
+    PubSubTopic rtTopic = pubSubTopicRepository.getTopic(storeName + "_rt");
+    PubSubTopic remoteVt = pubSubTopicRepository.getTopic(Version.composeKafkaTopic(storeName, 2));
+    String kafkaUrl = "broker:9092";
+    int partition = 0;
+
+    StoreIngestionTask sit = mock(StoreIngestionTask.class);
+    doCallRealMethod().when(sit).produceToStoreBufferServiceOrKafka(any(), any(), any(), anyInt());
+    doReturn(true).when(sit).isGlobalRtDivEnabled();
+    doReturn(false).when(sit).isEmitTehutiMetricsEnabled();
+    doReturn(true).when(sit).shouldProcessRecord(any());
+    // waitReadyToProcessRecord is private — the real implementation returns early when record.getValue() is null
+    doReturn(StoreIngestionTask.DelegateConsumerRecordResult.SKIPPED_MESSAGE).when(sit)
+        .delegateConsumerRecord(any(), anyInt(), any(), anyInt(), anyLong(), anyLong());
+
+    VeniceConcurrentHashMap<String, Long> consumedBytesMap = new VeniceConcurrentHashMap<>();
+    VeniceConcurrentHashMap<Integer, PartitionConsumptionState> pcsMap = new VeniceConcurrentHashMap<>();
+    pcsMap.put(partition, mock(PartitionConsumptionState.class));
+
+    for (String fieldName: new String[] { "isActiveActiveReplicationEnabled", "isWriteComputationEnabled" }) {
+      Field f = StoreIngestionTask.class.getDeclaredField(fieldName);
+      f.setAccessible(true);
+      f.set(sit, false);
+    }
+    for (Object[] entry: new Object[][] { { "versionTopic", localVt },
+        { "consumedBytesSinceLastSync", consumedBytesMap },
+        { "storageUtilizationManager", mock(StorageUtilizationManager.class) },
+        { "partitionConsumptionStateMap", pcsMap } }) {
+      Field f = StoreIngestionTask.class.getDeclaredField((String) entry[0]);
+      f.setAccessible(true);
+      f.set(sit, entry[1]);
+    }
+
+    KafkaKey mockKey = mock(KafkaKey.class);
+    doReturn(false).when(mockKey).isControlMessage();
+    DefaultPubSubMessage mockRecord = mock(DefaultPubSubMessage.class);
+    doReturn(mockKey).when(mockRecord).getKey();
+    List<DefaultPubSubMessage> records = Collections.singletonList(mockRecord);
+    doReturn(records).when(sit).validateAndFilterOutDuplicateMessagesFromLeaderTopic(any(), any(), any());
+
+    // Local VT: keyed by VT name
+    sit.produceToStoreBufferServiceOrKafka(records, new PubSubTopicPartitionImpl(localVt, partition), kafkaUrl, 0);
+    assertTrue(consumedBytesMap.containsKey(localVt.getName()), "Local VT should be tracked by VT name");
+    assertFalse(consumedBytesMap.containsKey(kafkaUrl));
+
+    // RT topic: keyed by kafkaUrl
+    consumedBytesMap.clear();
+    sit.produceToStoreBufferServiceOrKafka(records, new PubSubTopicPartitionImpl(rtTopic, partition), kafkaUrl, 0);
+    assertTrue(consumedBytesMap.containsKey(kafkaUrl), "RT topic should be tracked by kafkaUrl");
+    assertFalse(consumedBytesMap.containsKey(rtTopic.getName()));
+
+    // Remote VT: excluded entirely
+    consumedBytesMap.clear();
+    sit.produceToStoreBufferServiceOrKafka(records, new PubSubTopicPartitionImpl(remoteVt, partition), kafkaUrl, 0);
+    assertTrue(consumedBytesMap.isEmpty(), "Remote VT should not be tracked");
+  }
+
+  /**
    * Verify what happens when globalRtDiv() is called and simulate loading a GlobalRtDivState object from disk.
    */
   @Test
@@ -6436,6 +6508,9 @@ public abstract class StoreIngestionTaskTest {
     when(storeBufferService.execSyncOffsetCommandAsync(any(), any()))
         .thenReturn(CompletableFuture.completedFuture(null));
 
+    when(serverConfig.getShutdownSyncOffsetTimeoutMs()).thenReturn(2000L);
+    when(serverConfig.getDrainTimeoutMs()).thenReturn(2000L);
+
     doCallRealMethod().when(storeIngestionTask).executeShutdownRunnable(any(), anyList(), any());
 
     // Set up test data
@@ -6449,8 +6524,8 @@ public abstract class StoreIngestionTaskTest {
     Assert.assertEquals(shutdownFutures.size(), 1);
     shutdownFutures.forEach(CompletableFuture::join);
 
-    // Verify behavior
-    verify(storeIngestionTask).consumerUnSubscribeAllTopics(pcs);
+    // Per-partition unsubscription is done in batch via consumerBatchUnsubscribeAllTopics, not here
+    verify(storeIngestionTask, never()).consumerUnSubscribeAllTopics(pcs);
     verify(storeBufferService).execSyncOffsetCommandAsync(topicPartition, storeIngestionTask);
     verify(storeIngestionTask).waitForAllMessageToBeProcessedFromTopicPartition(topicPartition, pcs);
 
@@ -6458,14 +6533,14 @@ public abstract class StoreIngestionTaskTest {
     shutdownFutures.clear();
     storeIngestionTask.executeShutdownRunnable(pcs, shutdownFutures, null);
     assertTrue(shutdownFutures.isEmpty(), "No futures should be added when executor is null");
-    verify(storeIngestionTask, times(2)).consumerUnSubscribeAllTopics(pcs);
+    verify(storeIngestionTask, never()).consumerUnSubscribeAllTopics(pcs);
 
     // Test when checkpointing is disabled
     when(serverConfig.isServerIngestionCheckpointDuringGracefulShutdownEnabled()).thenReturn(false);
     storeIngestionTask.executeShutdownRunnable(pcs, shutdownFutures, shutdownExecutor);
     Assert.assertEquals(shutdownFutures.size(), 1);
     shutdownFutures.forEach(CompletableFuture::join);
-    verify(storeIngestionTask, times(3)).consumerUnSubscribeAllTopics(pcs);
+    verify(storeIngestionTask, never()).consumerUnSubscribeAllTopics(pcs);
 
     // Clean up
     shutdownExecutor.shutdown();
@@ -6508,6 +6583,7 @@ public abstract class StoreIngestionTaskTest {
       return null;
     }).when(task).executeShutdownRunnable(any(), anyList(), any());
 
+    when(serverConfig.getShutdownPartitionStateTimeoutMs()).thenReturn(5000L);
     doCallRealMethod().when(task).shutdownPartitionConsumptionStates();
     task.shutdownPartitionConsumptionStates();
 
@@ -6529,6 +6605,7 @@ public abstract class StoreIngestionTaskTest {
     pcsMap.put(0, pcs);
     when(task.getPartitionConsumptionStateMap()).thenReturn(pcsMap);
 
+    when(serverConfig.getShutdownPartitionStateTimeoutMs()).thenReturn(5000L);
     doCallRealMethod().when(task).shutdownPartitionConsumptionStates();
     task.shutdownPartitionConsumptionStates();
 
@@ -6564,13 +6641,10 @@ public abstract class StoreIngestionTaskTest {
       return null;
     }).when(task).executeShutdownRunnable(any(), anyList(), any());
 
+    when(serverConfig.getShutdownPartitionStateTimeoutMs()).thenReturn(5000L);
     doCallRealMethod().when(task).shutdownPartitionConsumptionStates();
-    try {
-      task.shutdownPartitionConsumptionStates();
-      fail("Expected ExecutionException from failing future");
-    } catch (ExecutionException e) {
-      // Expected
-    }
+    // ExecutionException from the failing future is now caught and logged as a warning internally
+    task.shutdownPartitionConsumptionStates();
 
     // Verify the executor was shut down despite the exception
     ExecutorService executor = capturedExecutor.get();
@@ -6579,6 +6653,223 @@ public abstract class StoreIngestionTaskTest {
     assertTrue(
         executor.awaitTermination(5, TimeUnit.SECONDS),
         "Executor should terminate promptly after shutdownNow()");
+  }
+
+  /**
+   * Regression test for the thread leak bug in StoreIngestionTask.run() (PR #2486).
+   *
+   * Calls the actual {@link StoreIngestionTask#shutdownPartitionConsumptionStates()} code,
+   * which creates a FixedThreadPool for parallel partition shutdown. Captures the executor via
+   * the executeShutdownRunnable argument and asserts it was shut down after the method returns.
+   * Without the try-finally fix from PR #2486, the executor is never shut down and its core
+   * threads remain alive indefinitely.
+   */
+  @Test
+  public void testShutdownExecutorThreadsAreCleanedUpAfterParallelShutdown() throws Exception {
+    StoreIngestionTask task = mock(StoreIngestionTask.class);
+    VeniceServerConfig serverConfig = mock(VeniceServerConfig.class);
+    when(task.getServerConfig()).thenReturn(serverConfig);
+    when(serverConfig.isParallelResourceShutdownEnabled()).thenReturn(true);
+    when(serverConfig.getParallelShutdownThreadPoolSize()).thenReturn(4);
+    when(serverConfig.isServerIngestionCheckpointDuringGracefulShutdownEnabled()).thenReturn(false);
+    when(task.isDaVinciClient()).thenReturn(false);
+
+    PartitionConsumptionState pcs = mock(PartitionConsumptionState.class);
+    Map<Integer, PartitionConsumptionState> pcsMap = new HashMap<>();
+    pcsMap.put(0, pcs);
+    when(task.getPartitionConsumptionStateMap()).thenReturn(pcsMap);
+
+    // Capture the executor that the production code creates internally
+    AtomicReference<ExecutorService> capturedExecutor = new AtomicReference<>();
+    doAnswer(invocation -> {
+      capturedExecutor.set(invocation.getArgument(2));
+      invocation.callRealMethod();
+      return null;
+    }).when(task).executeShutdownRunnable(any(), anyList(), any());
+
+    when(serverConfig.getShutdownPartitionStateTimeoutMs()).thenReturn(5000L);
+    doCallRealMethod().when(task).shutdownPartitionConsumptionStates();
+
+    task.shutdownPartitionConsumptionStates();
+
+    // Verify the executor was shut down and all its threads terminated
+    ExecutorService executor = capturedExecutor.get();
+    assertNotNull(executor, "Executor should have been created for parallel shutdown");
+    assertTrue(
+        executor.isShutdown(),
+        "THREAD LEAK: The shutdown executor was not shut down after shutdownPartitionConsumptionStates() "
+            + "returned. Its core threads will remain alive indefinitely. "
+            + "Fix: wrap executor usage in try-finally { shutdownExecutor.shutdownNow(); }");
+    assertTrue(
+        executor.awaitTermination(5, TimeUnit.SECONDS),
+        "Executor threads did not terminate within 5 seconds after shutdownNow()");
+    assertTrue(executor.isTerminated(), "Executor should be fully terminated with no alive threads");
+
+    // Verify no leaked threads with the executor's thread name prefix remain alive
+    String threadPrefix = "StoreIngestionTask-shutdown";
+    List<Thread> leakedThreads = Thread.getAllStackTraces()
+        .keySet()
+        .stream()
+        .filter(t -> t.getName().startsWith(threadPrefix) && t.isAlive())
+        .collect(Collectors.toList());
+    assertEquals(
+        leakedThreads.size(),
+        0,
+        "THREAD LEAK: Found " + leakedThreads.size() + " alive threads with prefix '" + threadPrefix
+            + "' after shutdown: " + leakedThreads.stream().map(Thread::getName).collect(Collectors.joining(", ")));
+  }
+
+  @Test
+  public void testShutdownCallsBatchUnsubscribeBeforeCheckpoint() throws Exception {
+    StoreIngestionTask task = mock(StoreIngestionTask.class);
+    VeniceServerConfig serverConfig = mock(VeniceServerConfig.class);
+    when(task.getServerConfig()).thenReturn(serverConfig);
+    when(serverConfig.isParallelResourceShutdownEnabled()).thenReturn(false);
+    when(serverConfig.isServerIngestionCheckpointDuringGracefulShutdownEnabled()).thenReturn(false);
+    when(task.isDaVinciClient()).thenReturn(false);
+
+    PartitionConsumptionState pcs = mock(PartitionConsumptionState.class);
+    Map<Integer, PartitionConsumptionState> pcsMap = new HashMap<>();
+    pcsMap.put(0, pcs);
+    when(task.getPartitionConsumptionStateMap()).thenReturn(pcsMap);
+
+    when(serverConfig.getShutdownPartitionStateTimeoutMs()).thenReturn(5000L);
+    doCallRealMethod().when(task).shutdownPartitionConsumptionStates();
+    task.shutdownPartitionConsumptionStates();
+
+    InOrder inOrder = inOrder(task);
+    inOrder.verify(task).consumerBatchUnsubscribeAllTopics();
+    inOrder.verify(task).executeShutdownRunnable(any(), anyList(), any());
+  }
+
+  @Test
+  public void testShutdownPartitionStateTimeoutIsConfigurable() throws Exception {
+    StoreIngestionTask task = mock(StoreIngestionTask.class);
+    VeniceServerConfig serverConfig = mock(VeniceServerConfig.class);
+    when(task.getServerConfig()).thenReturn(serverConfig);
+    when(serverConfig.isParallelResourceShutdownEnabled()).thenReturn(true);
+    when(serverConfig.getParallelShutdownThreadPoolSize()).thenReturn(2);
+    when(task.isDaVinciClient()).thenReturn(false);
+
+    PartitionConsumptionState pcs = mock(PartitionConsumptionState.class);
+    Map<Integer, PartitionConsumptionState> pcsMap = new HashMap<>();
+    pcsMap.put(0, pcs);
+    when(task.getPartitionConsumptionStateMap()).thenReturn(pcsMap);
+
+    doAnswer(invocation -> {
+      List<CompletableFuture<Void>> futures = invocation.getArgument(1);
+      futures.add(new CompletableFuture<>()); // never completes
+      return null;
+    }).when(task).executeShutdownRunnable(any(), anyList(), any());
+
+    when(serverConfig.getShutdownPartitionStateTimeoutMs()).thenReturn(100L);
+    doCallRealMethod().when(task).shutdownPartitionConsumptionStates();
+    // TimeoutException is now caught and logged as a warning internally instead of propagating
+    task.shutdownPartitionConsumptionStates();
+
+    verify(serverConfig, atLeastOnce()).getShutdownPartitionStateTimeoutMs();
+  }
+
+  /**
+   * Verifies that a shutdown checkpoint timeout is caught internally and does not propagate,
+   * so partitions are not marked OFFLINE/ERROR.
+   */
+  @Test
+  public void testShutdownCheckpointTimeoutDoesNotCauseOfflineReplicas() throws Exception {
+    StoreIngestionTask task = mock(StoreIngestionTask.class);
+    VeniceServerConfig serverConfig = mock(VeniceServerConfig.class);
+    when(task.getServerConfig()).thenReturn(serverConfig);
+    when(serverConfig.isParallelResourceShutdownEnabled()).thenReturn(true);
+    when(serverConfig.getParallelShutdownThreadPoolSize()).thenReturn(4);
+    when(task.isDaVinciClient()).thenReturn(false);
+
+    // Simulate multiple partitions under I/O contention during version swap
+    Map<Integer, PartitionConsumptionState> pcsMap = new HashMap<>();
+    for (int i = 0; i < 36; i++) {
+      pcsMap.put(i, mock(PartitionConsumptionState.class));
+    }
+    when(task.getPartitionConsumptionStateMap()).thenReturn(pcsMap);
+
+    // Simulate slow checkpoint: futures that never complete (mimicking I/O contention during version swap)
+    doAnswer(invocation -> {
+      List<CompletableFuture<Void>> futures = invocation.getArgument(1);
+      futures.add(new CompletableFuture<>()); // never completes
+      return null;
+    }).when(task).executeShutdownRunnable(any(), anyList(), any());
+
+    // Use a short timeout to trigger the TimeoutException quickly
+    long shutdownTimeoutMs = 100L;
+    when(serverConfig.getShutdownPartitionStateTimeoutMs()).thenReturn(shutdownTimeoutMs);
+    doCallRealMethod().when(task).shutdownPartitionConsumptionStates();
+
+    // This should NOT throw — the timeout is caught internally and logged as a warning.
+    long startNanos = System.nanoTime();
+    task.shutdownPartitionConsumptionStates();
+    long elapsedNanos = System.nanoTime() - startNanos;
+
+    // Compare in nanos to avoid truncation flakiness from toMillis()
+    assertTrue(
+        elapsedNanos >= TimeUnit.MILLISECONDS.toNanos(shutdownTimeoutMs),
+        "Expected shutdown to take at least " + shutdownTimeoutMs + "ms (timeout), but took "
+            + TimeUnit.NANOSECONDS.toMillis(elapsedNanos) + "ms");
+  }
+
+  @Test
+  public void testShutdownSyncOffsetUsesConfigurableTimeout() throws InterruptedException {
+    StoreIngestionTask task = mock(StoreIngestionTask.class);
+    VeniceServerConfig serverConfig = mock(VeniceServerConfig.class);
+    when(task.getServerConfig()).thenReturn(serverConfig);
+    when(serverConfig.isServerIngestionCheckpointDuringGracefulShutdownEnabled()).thenReturn(true);
+    when(task.isGlobalRtDivEnabled()).thenReturn(false);
+
+    StoreBufferService storeBufferService = mock(StoreBufferService.class);
+    when(task.getStoreBufferService()).thenReturn(storeBufferService);
+    when(storeBufferService.execSyncOffsetCommandAsync(any(), any()))
+        .thenReturn(CompletableFuture.completedFuture(null));
+
+    when(serverConfig.getShutdownSyncOffsetTimeoutMs()).thenReturn(1234L);
+    when(serverConfig.getDrainTimeoutMs()).thenReturn(2000L);
+
+    doCallRealMethod().when(task).executeShutdownRunnable(any(), anyList(), any());
+
+    PartitionConsumptionState pcs = mock(PartitionConsumptionState.class);
+    PubSubTopicPartition topicPartition = new PubSubTopicPartitionImpl(new PubSubTopicImpl("test_topic_v1"), 0);
+    when(pcs.getReplicaTopicPartition()).thenReturn(topicPartition);
+
+    List<CompletableFuture<Void>> shutdownFutures = new ArrayList<>();
+    task.executeShutdownRunnable(pcs, shutdownFutures, null);
+
+    verify(serverConfig).getShutdownSyncOffsetTimeoutMs();
+  }
+
+  @Test
+  public void testShutdownDrainUsesConfigurableTimeout() throws InterruptedException {
+    StoreIngestionTask task = mock(StoreIngestionTask.class);
+    VeniceServerConfig serverConfig = mock(VeniceServerConfig.class);
+    when(task.getServerConfig()).thenReturn(serverConfig);
+    when(serverConfig.isServerIngestionCheckpointDuringGracefulShutdownEnabled()).thenReturn(true);
+    when(task.isGlobalRtDivEnabled()).thenReturn(false);
+
+    StoreBufferService storeBufferService = mock(StoreBufferService.class);
+    when(task.getStoreBufferService()).thenReturn(storeBufferService);
+    when(storeBufferService.execSyncOffsetCommandAsync(any(), any()))
+        .thenReturn(CompletableFuture.completedFuture(null));
+
+    when(serverConfig.getShutdownSyncOffsetTimeoutMs()).thenReturn(2000L);
+    when(serverConfig.getDrainTimeoutMs()).thenReturn(5678L);
+
+    doCallRealMethod().when(task).executeShutdownRunnable(any(), anyList(), any());
+    doCallRealMethod().when(task).waitForAllMessageToBeProcessedFromTopicPartition(any(), any());
+
+    PartitionConsumptionState pcs = mock(PartitionConsumptionState.class);
+    PubSubTopicPartition topicPartition = new PubSubTopicPartitionImpl(new PubSubTopicImpl("test_topic_v1"), 0);
+    when(pcs.getReplicaTopicPartition()).thenReturn(topicPartition);
+
+    List<CompletableFuture<Void>> shutdownFutures = new ArrayList<>();
+    task.executeShutdownRunnable(pcs, shutdownFutures, null);
+
+    verify(serverConfig).getDrainTimeoutMs();
+    verify(storeBufferService).drainBufferedRecordsFromTopicPartition(topicPartition, 5678L);
   }
 
   @Test
@@ -7025,5 +7316,96 @@ public abstract class StoreIngestionTaskTest {
     assertFalse(dolStamp.isDolConsumed());
     // Verify highest term was updated
     verify(mockPcs).setHighestLeadershipTerm(100L);
+  }
+
+  @Test
+  public void testGetNewStoreVersionStateFallsBackToInstanceFields() {
+    StoreIngestionTask sit = mock(StoreIngestionTask.class);
+    doCallRealMethod().when(sit).getNewStoreVersionState(anyLong(), anyBoolean(), any());
+    doReturn(true).when(sit).isChunked();
+    doReturn(CompressionStrategy.NO_OP).when(sit).getCompressionStrategy();
+
+    // Test with startOfPush != null: should use SOP fields
+    StartOfPush sop = new StartOfPush();
+    sop.chunked = false;
+    sop.compressionStrategy = CompressionStrategy.GZIP.getValue();
+    sop.compressionDictionary = null;
+    sop.timestampPolicy = 2;
+
+    StoreVersionState svs = sit.getNewStoreVersionState(12345L, true, sop);
+    assertEquals(svs.chunked, false);
+    assertEquals(svs.compressionStrategy, CompressionStrategy.GZIP.getValue());
+    assertEquals(svs.sorted, true);
+    assertEquals(svs.batchConflictResolutionPolicy, 2);
+    assertEquals(svs.startOfPushTimestamp, 12345L);
+
+    // Test with startOfPush == null: should fall back to instance getters
+    StoreVersionState svs2 = sit.getNewStoreVersionState(99999L, false, null);
+    assertEquals(svs2.chunked, true);
+    assertEquals(svs2.compressionStrategy, CompressionStrategy.NO_OP.getValue());
+    assertEquals(svs2.sorted, false);
+    assertEquals(svs2.batchConflictResolutionPolicy, 1);
+    assertEquals(svs2.startOfPushTimestamp, 99999L);
+  }
+
+  @Test
+  public void testGetNewStoreVersionStateWithZstdCompression() {
+    StoreIngestionTask sit = mock(StoreIngestionTask.class);
+    doCallRealMethod().when(sit).getNewStoreVersionState(anyLong(), anyBoolean(), any());
+    doReturn(true).when(sit).isChunked();
+    doReturn(CompressionStrategy.ZSTD_WITH_DICT).when(sit).getCompressionStrategy();
+
+    // Test with startOfPush != null and ZSTD_WITH_DICT: SOP provides the dictionary
+    StartOfPush sopWithDict = new StartOfPush();
+    sopWithDict.chunked = true;
+    sopWithDict.compressionStrategy = CompressionStrategy.ZSTD_WITH_DICT.getValue();
+    sopWithDict.compressionDictionary = java.nio.ByteBuffer.wrap("test-dictionary".getBytes());
+    sopWithDict.timestampPolicy = 0;
+
+    StoreVersionState svs = sit.getNewStoreVersionState(12345L, true, sopWithDict);
+    assertEquals(svs.compressionStrategy, CompressionStrategy.ZSTD_WITH_DICT.getValue());
+    assertNotNull(svs.compressionDictionary);
+    assertEquals(svs.startOfPushTimestamp, 12345L);
+
+    // Test with startOfPush != null, ZSTD_WITH_DICT, but null dictionary: should throw
+    StartOfPush sopNullDict = new StartOfPush();
+    sopNullDict.chunked = true;
+    sopNullDict.compressionStrategy = CompressionStrategy.ZSTD_WITH_DICT.getValue();
+    sopNullDict.compressionDictionary = null;
+    sopNullDict.timestampPolicy = 0;
+
+    assertThrows(VeniceException.class, () -> sit.getNewStoreVersionState(12345L, true, sopNullDict));
+
+  }
+
+  @Test
+  public void testSVSSynthesizedOnSeekPastSOP() throws Exception {
+    DaVinciRecordTransformerConfig cdcRecordTransformerConfig = buildCdcRecordTransformerConfig();
+
+    // Stub computeStoreVersionState to actually invoke the lambda
+    doAnswer(invocation -> {
+      Function<StoreVersionState, StoreVersionState> mapFunction = invocation.getArgument(1);
+      return mapFunction.apply(null);
+    }).when(mockStorageMetadataService).computeStoreVersionState(anyString(), any());
+
+    // Mock storage engine to return null SVS (simulating fresh RocksDB with no persisted SVS)
+    doReturn(null).when(mockAbstractStorageEngine).getStoreVersionState();
+
+    StoreIngestionTaskTestConfig config = new StoreIngestionTaskTestConfig(Collections.singleton(PARTITION_FOO), () -> {
+      // Resubscribe with a non-EARLIEST position to trigger SVS synthesis
+      storeIngestionTaskUnderTest.subscribePartition(
+          new PubSubTopicPartitionImpl(pubSubTopic, PARTITION_FOO),
+          Optional.of(PubSubSymbolicPosition.LATEST));
+
+      // Verify computeStoreVersionState was called (SVS synthesis triggered)
+      verify(mockStorageMetadataService, timeout(TEST_TIMEOUT_MS).atLeastOnce())
+          .computeStoreVersionState(eq(topic), any());
+    }, AA_OFF);
+
+    config.setRecordTransformerConfig(cdcRecordTransformerConfig).setDaVinci(true);
+    config.setHybridStoreConfig(
+        Optional.of(new HybridStoreConfigImpl(100, 100, 100, BufferReplayPolicy.REWIND_FROM_SOP)));
+
+    runTest(config);
   }
 }

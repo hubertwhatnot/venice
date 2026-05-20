@@ -17,6 +17,7 @@ import com.linkedin.venice.pubsub.api.PubSubConsumerAdapter;
 import com.linkedin.venice.pubsub.api.PubSubPosition;
 import com.linkedin.venice.pubsub.api.PubSubTopic;
 import com.linkedin.venice.pubsub.api.PubSubTopicPartition;
+import com.linkedin.venice.utils.DaemonThreadFactory;
 import com.linkedin.venice.utils.ExceptionUtils;
 import com.linkedin.venice.utils.LatencyUtils;
 import com.linkedin.venice.utils.RandomAccessDaemonThreadFactory;
@@ -27,6 +28,7 @@ import com.linkedin.venice.utils.VeniceProperties;
 import com.linkedin.venice.utils.concurrent.VeniceConcurrentHashMap;
 import com.linkedin.venice.utils.locks.AutoCloseableLock;
 import io.tehuti.metrics.MetricsRepository;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -34,9 +36,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.IntConsumer;
 import java.util.function.LongSupplier;
@@ -89,6 +94,7 @@ public abstract class KafkaConsumerService extends AbstractKafkaConsumerService 
   private final Logger LOGGER;
   private final ExecutorService consumerExecutor;
   private final ExecutorService crossTpProcessingPool;
+  private final ExecutorService batchUnsubscribeExecutor;
   private static final int SHUTDOWN_TIMEOUT_IN_SECOND = 1;
   // 4MB bitset size, 2 bitmaps for active and old bitset
   private static final RedundantExceptionFilter REDUNDANT_LOGGING_FILTER =
@@ -109,7 +115,7 @@ public abstract class KafkaConsumerService extends AbstractKafkaConsumerService 
       final IngestionThrottler ingestionThrottler,
       final KafkaClusterBasedRecordThrottler kafkaClusterBasedRecordThrottler,
       final MetricsRepository metricsRepository,
-      final String kafkaClusterAlias,
+      final String pubsubRegionAlias,
       final long sharedConsumerNonExistingTopicCleanupDelayMS,
       final StaleTopicChecker staleTopicChecker,
       final boolean liveConfigBasedKafkaThrottlingEnabled,
@@ -135,15 +141,22 @@ public abstract class KafkaConsumerService extends AbstractKafkaConsumerService 
 
     // Use the shared cross-TP processing pool passed from AggKafkaConsumerService
     this.crossTpProcessingPool = crossTpProcessingPool;
+    // Dedicated pool for parallel per-consumer batch unsubscription. Sized to the number of
+    // SharedKafkaConsumers since that's the maximum useful parallelism (each future acquires a
+    // different per-consumer lock; extra threads would just wait on locks).
+    this.batchUnsubscribeExecutor = Executors.newFixedThreadPool(
+        numOfConsumersPerKafkaCluster,
+        new DaemonThreadFactory("KafkaConsumerService-batch-unsub", serverConfig.getLogContext()));
     this.consumerToConsumptionTask = new IndexedHashMap<>(numOfConsumersPerKafkaCluster);
     this.aggStats = statsOverride != null
         ? statsOverride
         : createAggKafkaConsumerServiceStats(
             metricsRepository,
-            kafkaClusterAlias,
+            pubsubRegionAlias,
             this::getMaxElapsedTimeMSSinceLastPollInConsumerPool,
             metadataRepository,
-            isUnregisterMetricForDeletedStoreEnabled);
+            isUnregisterMetricForDeletedStoreEnabled,
+            serverConfig.getClusterName());
 
     VeniceProperties properties = new VeniceProperties(consumerProperties);
     PubSubConsumerAdapterContext.Builder contextBuilder =
@@ -151,7 +164,8 @@ public abstract class KafkaConsumerService extends AbstractKafkaConsumerService 
             .setPubSubMessageDeserializer(pubSubContext.getPubSubMessageDeserializer())
             .setStoreChangeNotifier(pubSubContext.getStoreChangeNotifier())
             .setIsOffsetCollectionEnabled(isKafkaConsumerOffsetCollectionEnabled)
-            .setPubSubPositionTypeRegistry(serverConfig.getPubSubPositionTypeRegistry());
+            .setPubSubPositionTypeRegistry(serverConfig.getPubSubPositionTypeRegistry())
+            .setPubSubTopicRepository(pubSubContext.getPubSubTopicRepository());
     this.consumerPollTracker = new ConsumerPollTracker(time);
     PubSubConsumerAdapterFactory pubSubConsumerAdapterFactory =
         pubSubContext.getPubSubClientsFactory().getConsumerAdapterFactory();
@@ -206,7 +220,8 @@ public abstract class KafkaConsumerService extends AbstractKafkaConsumerService 
       this.inactiveTopicPartitionChecker = new InactiveTopicPartitionChecker(
           getConsumerToConsumptionTask(),
           serverConfig.getInactiveTopicPartitionCheckerInternalInSeconds(),
-          serverConfig.getInactiveTopicPartitionCheckerThresholdInSeconds());
+          serverConfig.getInactiveTopicPartitionCheckerThresholdInSeconds(),
+          serverConfig.getLogContext());
       LOGGER.info("Created InactiveTopicPartitionChecker for consumer pool type: {}", poolType);
     } else {
       this.inactiveTopicPartitionChecker = null;
@@ -321,27 +336,47 @@ public abstract class KafkaConsumerService extends AbstractKafkaConsumerService 
     }
     /**
      * Leverage {@link PubSubConsumerAdapter#batchUnsubscribe(Set)}.
+     * Per-consumer locks are independent, so unsubscriptions on different SharedKafkaConsumers run
+     * in parallel. This reduces the total time from N_consumers × waitAfterUnsubscribe_timeout
+     * (sequential) to a single waitAfterUnsubscribe_timeout (parallel), which is critical for fast
+     * StoreIngestionTask shutdown.
      */
+    List<CompletableFuture<Void>> futures = new ArrayList<>(consumerUnSubTopicPartitionSet.size());
     consumerUnSubTopicPartitionSet.forEach((sharedConsumer, tpSet) -> {
-      ConsumptionTask task = consumerToConsumptionTask.get(sharedConsumer);
-      /**
-       * Refer {@link AbstractKafkaConsumerService#startConsumptionIntoDataReceiver} for avoiding race condition caused by
-       * setting data receiver and unsubscribing concurrently for the same topic partition on a shared consumer.
-       */
-      try (AutoCloseableLock ignored = AutoCloseableLock.of(consumerToLocks.get(sharedConsumer))) {
-        sharedConsumer.batchUnsubscribe(tpSet);
-        tpSet.forEach(task::removeDataReceiver);
-      }
-      tpSet.forEach(
-          tp -> versionTopicToTopicPartitionToConsumer.compute(versionTopic, (k, topicPartitionToConsumerMap) -> {
-            if (topicPartitionToConsumerMap != null) {
-              topicPartitionToConsumerMap.remove(tp);
-              return topicPartitionToConsumerMap.isEmpty() ? null : topicPartitionToConsumerMap;
-            } else {
-              return null;
-            }
-          }));
+      futures.add(CompletableFuture.runAsync(() -> {
+        ConsumptionTask task = consumerToConsumptionTask.get(sharedConsumer);
+        /**
+         * Refer {@link AbstractKafkaConsumerService#startConsumptionIntoDataReceiver} for avoiding race condition caused
+         * by setting data receiver and unsubscribing concurrently for the same topic partition on a shared consumer.
+         */
+        try (AutoCloseableLock ignored = AutoCloseableLock.of(consumerToLocks.get(sharedConsumer))) {
+          sharedConsumer.batchUnsubscribe(tpSet);
+          tpSet.forEach(task::removeDataReceiver);
+        }
+        tpSet.forEach(
+            tp -> versionTopicToTopicPartitionToConsumer.compute(versionTopic, (k, topicPartitionToConsumerMap) -> {
+              if (topicPartitionToConsumerMap != null) {
+                topicPartitionToConsumerMap.remove(tp);
+                return topicPartitionToConsumerMap.isEmpty() ? null : topicPartitionToConsumerMap;
+              } else {
+                return null;
+              }
+            }));
+      }, batchUnsubscribeExecutor));
     });
+    long timeoutMs = SharedKafkaConsumer.DEFAULT_MAX_WAIT_MS + TimeUnit.SECONDS.toMillis(5);
+    try {
+      CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).get(timeoutMs, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      futures.forEach(f -> f.cancel(true));
+      Thread.currentThread().interrupt();
+    } catch (TimeoutException e) {
+      futures.forEach(f -> f.cancel(true));
+      LOGGER.warn("Batch unsubscribe for {} timed out after {}ms", versionTopic, timeoutMs, e);
+    } catch (ExecutionException e) {
+      futures.forEach(f -> f.cancel(true));
+      LOGGER.error("Batch unsubscribe for {} failed", versionTopic, e);
+    }
   }
 
   @Override
@@ -360,6 +395,8 @@ public abstract class KafkaConsumerService extends AbstractKafkaConsumerService 
     if (inactiveTopicPartitionChecker != null) {
       inactiveTopicPartitionChecker.stop();
     }
+    batchUnsubscribeExecutor.shutdownNow();
+    batchUnsubscribeExecutor.awaitTermination(SHUTDOWN_TIMEOUT_IN_SECOND, TimeUnit.SECONDS);
     consumerToConsumptionTask.values().forEach(ConsumptionTask::stop);
     long beginningTime = System.currentTimeMillis();
     boolean gracefulShutdownSuccess = consumerExecutor.awaitTermination(SHUTDOWN_TIMEOUT_IN_SECOND, TimeUnit.SECONDS);
@@ -400,17 +437,21 @@ public abstract class KafkaConsumerService extends AbstractKafkaConsumerService 
 
   private AggKafkaConsumerServiceStats createAggKafkaConsumerServiceStats(
       MetricsRepository metricsRepository,
-      String kafkaClusterAlias,
+      String regionAlias,
       LongSupplier getMaxElapsedTimeSinceLastPollInConsumerPool,
       ReadOnlyStoreRepository metadataRepository,
-      boolean isUnregisterMetricForDeletedStoreEnabled) {
-    String nameWithKafkaClusterAlias = "kafka_consumer_service_for_" + kafkaClusterAlias;
+      boolean isUnregisterMetricForDeletedStoreEnabled,
+      String veniceClusterName) {
+    String tehutiStatsNamePrefix = "kafka_consumer_service_for_" + regionAlias + poolType.getStatSuffix();
     return new AggKafkaConsumerServiceStats(
-        nameWithKafkaClusterAlias,
+        tehutiStatsNamePrefix,
         metricsRepository,
         metadataRepository,
         getMaxElapsedTimeSinceLastPollInConsumerPool,
-        isUnregisterMetricForDeletedStoreEnabled);
+        isUnregisterMetricForDeletedStoreEnabled,
+        veniceClusterName,
+        regionAlias,
+        poolType);
   }
 
   @Override
@@ -526,7 +567,7 @@ public abstract class KafkaConsumerService extends AbstractKafkaConsumerService 
         IngestionThrottler ingestionThrottler,
         KafkaClusterBasedRecordThrottler kafkaClusterBasedRecordThrottler,
         MetricsRepository metricsRepository,
-        String kafkaClusterAlias,
+        String pubsubRegionAlias,
         long sharedConsumerNonExistingTopicCleanupDelayMS,
         StaleTopicChecker staleTopicChecker,
         boolean liveConfigBasedKafkaThrottlingEnabled,
@@ -555,6 +596,8 @@ public abstract class KafkaConsumerService extends AbstractKafkaConsumerService 
       totalPartitions += subscribedPartitionCount;
       minPartitionsPerConsumer = Math.min(minPartitionsPerConsumer, subscribedPartitionCount);
       maxPartitionsPerConsumer = Math.max(maxPartitionsPerConsumer, subscribedPartitionCount);
+      // Record raw per-consumer partition count to OTel histogram (asymmetric: Tehuti uses pre-computed gauges)
+      aggStats.recordTotalPartitionAssignmentForOtel(subscribedPartitionCount);
     }
     int avgPartitionsPerConsumer = totalPartitions / consumerToConsumptionTask.size();
 
