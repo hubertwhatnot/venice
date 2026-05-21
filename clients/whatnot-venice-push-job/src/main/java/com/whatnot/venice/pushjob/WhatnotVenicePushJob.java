@@ -124,7 +124,6 @@ public class WhatnotVenicePushJob {
   /** Default read quota applied to stores auto-created by this job (Venice default is 1800 CU = ~1800 single-get QPS). */
   private static final long DEFAULT_READ_QUOTA_CU = 500_000L;
 
-  /** Default partition count applied to stores auto-created by this job (cluster default is 100, oversized for Laser-shaped stores). */
   private static final int DEFAULT_PARTITION_COUNT = 3;
 
   /** Reserved field name for the simple (JSON blob) schema mode. */
