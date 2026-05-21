@@ -124,6 +124,8 @@ public class WhatnotVenicePushJob {
   /** Default read quota applied to stores auto-created by this job (Venice default is 1800 CU = ~1800 single-get QPS). */
   private static final long DEFAULT_READ_QUOTA_CU = 500_000L;
 
+  private static final int DEFAULT_PARTITION_COUNT = 3;
+
   /** Reserved field name for the simple (JSON blob) schema mode. */
   static final String SIMPLE_VALUE_FIELD = "laser_simple_value";
 
@@ -358,9 +360,10 @@ public class WhatnotVenicePushJob {
       UpdateStoreQueryParams params = new UpdateStoreQueryParams().setCompressionStrategy(DEFAULT_COMPRESSION_STRATEGY)
           .setBatchGetLimit(DEFAULT_BATCH_GET_LIMIT)
           .setStorageQuotaInByte(DEFAULT_STORAGE_QUOTA_BYTES)
-          .setReadQuotaInCU(DEFAULT_READ_QUOTA_CU);
+          .setReadQuotaInCU(DEFAULT_READ_QUOTA_CU)
+          .setPartitionCount(DEFAULT_PARTITION_COUNT);
       LOGGER.info(
-          "Store '{}' not found; creating with owner='{}', keySchema={}, valueSchema={}, compression={}, batchGetLimit={}, storageQuota={}, readQuota={}",
+          "Store '{}' not found; creating with owner='{}', keySchema={}, valueSchema={}, compression={}, batchGetLimit={}, storageQuota={}, readQuota={}, partitionCount={}",
           jobArgs.storeName,
           STORE_OWNER,
           DEFAULT_KEY_SCHEMA,
@@ -368,7 +371,8 @@ public class WhatnotVenicePushJob {
           DEFAULT_COMPRESSION_STRATEGY,
           DEFAULT_BATCH_GET_LIMIT,
           DEFAULT_STORAGE_QUOTA_BYTES,
-          DEFAULT_READ_QUOTA_CU);
+          DEFAULT_READ_QUOTA_CU,
+          DEFAULT_PARTITION_COUNT);
       ControllerResponse createResp = client
           .createNewStoreWithParameters(jobArgs.storeName, STORE_OWNER, DEFAULT_KEY_SCHEMA, valueSchemaStr, params);
       if (createResp.isError()) {
