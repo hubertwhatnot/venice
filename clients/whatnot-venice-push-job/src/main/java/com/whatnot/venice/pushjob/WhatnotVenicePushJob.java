@@ -327,7 +327,8 @@ public class WhatnotVenicePushJob {
         LOGGER.info("Push job completed successfully on attempt {}", attempt);
         return;
       } catch (VeniceException e) {
-        boolean killedByController = e.getMessage() != null && e.getMessage().contains("killed by the controller");
+        String msg = e.getMessage() == null ? "" : e.getMessage();
+        boolean killedByController = msg.contains("cancelled job group") || msg.contains("killed by the controller");
         if (!killedByController || attempt == VPJ_MAX_ATTEMPTS) {
           throw e;
         }
