@@ -28,6 +28,7 @@ import com.linkedin.venice.controllerapi.ControllerResponse;
 import com.linkedin.venice.controllerapi.SchemaResponse;
 import com.linkedin.venice.controllerapi.StoreResponse;
 import com.linkedin.venice.controllerapi.UpdateStoreQueryParams;
+import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.hadoop.VenicePushJob;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -38,6 +39,8 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import org.apache.avro.Schema;
 import org.apache.logging.log4j.LogManager;
@@ -125,6 +128,12 @@ public class WhatnotVenicePushJob {
   private static final long DEFAULT_READ_QUOTA_CU = 500_000L;
 
   private static final int DEFAULT_PARTITION_COUNT = 3;
+
+  /** Retry the VPJ run() if the controller kills the push (typically deploy-induced). */
+  private static final int VPJ_MAX_ATTEMPTS = 3;
+  private static final long VPJ_RETRY_INITIAL_BACKOFF_MS = TimeUnit.SECONDS.toMillis(60);
+  private static final long VPJ_RETRY_MAX_BACKOFF_MS = TimeUnit.MINUTES.toMillis(10);
+  private static final long VPJ_RETRY_JITTER_MS = TimeUnit.SECONDS.toMillis(30);
 
   /** Reserved field name for the simple (JSON blob) schema mode. */
   static final String SIMPLE_VALUE_FIELD = "laser_simple_value";
@@ -307,13 +316,37 @@ public class WhatnotVenicePushJob {
     df.write().format("avro").option("avroSchema", combinedSchema.toString()).save(avroOutputPath);
     LOGGER.info("Avro files written to: {}", avroOutputPath);
 
-    // Push Avro files to Venice via Kafka
-    LOGGER.info("Running VenicePushJob for store: {}", jobArgs.storeName);
+    // Push Avro files to Venice via Kafka, retrying transient controller kills
+    // (e.g., during a chart rollout that briefly trips OfflinePushMonitor).
     Properties vpjProps = buildVpjProperties(jobArgs, kafkaCreds, avroOutputPath);
-    try (VenicePushJob vpj = new VenicePushJob("Whatnot Venice Push Job: " + jobArgs.storeName, vpjProps)) {
-      vpj.run();
+    long backoffMs = VPJ_RETRY_INITIAL_BACKOFF_MS;
+    for (int attempt = 1; attempt <= VPJ_MAX_ATTEMPTS; attempt++) {
+      LOGGER.info("VPJ attempt {}/{} for store: {}", attempt, VPJ_MAX_ATTEMPTS, jobArgs.storeName);
+      try (VenicePushJob vpj = new VenicePushJob("Whatnot Venice Push Job: " + jobArgs.storeName, vpjProps)) {
+        vpj.run();
+        LOGGER.info("Push job completed successfully on attempt {}", attempt);
+        return;
+      } catch (VeniceException e) {
+        boolean killedByController = e.getMessage() != null && e.getMessage().contains("killed by the controller");
+        if (!killedByController || attempt == VPJ_MAX_ATTEMPTS) {
+          throw e;
+        }
+        // Jitter so concurrent retried jobs don't synchronize on the same wake-up.
+        long waitMs = backoffMs + ThreadLocalRandom.current().nextLong(0, VPJ_RETRY_JITTER_MS);
+        LOGGER.warn(
+            "VPJ attempt {} killed by controller (likely deploy-induced). " + "Retrying after {}s. Cause: {}",
+            attempt,
+            waitMs / 1000,
+            e.getMessage());
+        try {
+          Thread.sleep(waitMs);
+        } catch (InterruptedException ie) {
+          Thread.currentThread().interrupt();
+          throw new VeniceException("Interrupted while waiting to retry VPJ", ie);
+        }
+        backoffMs = Math.min(backoffMs * 2, VPJ_RETRY_MAX_BACKOFF_MS);
+      }
     }
-    LOGGER.info("Push job completed successfully");
   }
 
   /**
