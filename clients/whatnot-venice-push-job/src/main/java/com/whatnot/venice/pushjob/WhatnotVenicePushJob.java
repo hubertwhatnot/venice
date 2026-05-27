@@ -130,10 +130,10 @@ public class WhatnotVenicePushJob {
   private static final int DEFAULT_PARTITION_COUNT = 3;
 
   /** Retry the VPJ run() if the controller kills the push (typically deploy-induced). */
-  private static final long VPJ_RETRY_DEADLINE_MS = TimeUnit.MINUTES.toMillis(10);
-  private static final long VPJ_RETRY_INITIAL_BACKOFF_MS = TimeUnit.SECONDS.toMillis(60);
+  private static final int VPJ_MAX_ATTEMPTS = 3;
+  private static final long VPJ_RETRY_INITIAL_BACKOFF_MS = TimeUnit.MINUTES.toMillis(2);
   private static final long VPJ_RETRY_MAX_BACKOFF_MS = TimeUnit.MINUTES.toMillis(5);
-  private static final long VPJ_RETRY_JITTER_MS = TimeUnit.SECONDS.toMillis(30);
+  private static final long VPJ_RETRY_JITTER_MS = TimeUnit.SECONDS.toMillis(60);
 
   /** Reserved field name for the simple (JSON blob) schema mode. */
   static final String SIMPLE_VALUE_FIELD = "laser_simple_value";
@@ -319,12 +319,9 @@ public class WhatnotVenicePushJob {
     // Push Avro files to Venice via Kafka, retrying transient controller kills
     // (e.g., during a chart rollout that briefly trips OfflinePushMonitor).
     Properties vpjProps = buildVpjProperties(jobArgs, kafkaCreds, avroOutputPath);
-    long deadline = System.currentTimeMillis() + VPJ_RETRY_DEADLINE_MS;
     long backoffMs = VPJ_RETRY_INITIAL_BACKOFF_MS;
-    int attempt = 0;
-    while (true) {
-      attempt++;
-      LOGGER.info("VPJ attempt {} for store: {}", attempt, jobArgs.storeName);
+    for (int attempt = 1; attempt <= VPJ_MAX_ATTEMPTS; attempt++) {
+      LOGGER.info("VPJ attempt {}/{} for store: {}", attempt, VPJ_MAX_ATTEMPTS, jobArgs.storeName);
       try (VenicePushJob vpj = new VenicePushJob("Whatnot Venice Push Job: " + jobArgs.storeName, vpjProps)) {
         vpj.run();
         LOGGER.info("Push job completed successfully on attempt {}", attempt);
@@ -332,11 +329,10 @@ public class WhatnotVenicePushJob {
       } catch (VeniceException e) {
         String msg = e.getMessage() == null ? "" : e.getMessage();
         boolean killedByController = msg.contains("cancelled job group") || msg.contains("killed by the controller");
-        long remainingMs = deadline - System.currentTimeMillis();
-        long waitMs = backoffMs + ThreadLocalRandom.current().nextLong(0, VPJ_RETRY_JITTER_MS);
-        if (!killedByController || remainingMs <= waitMs) {
+        if (!killedByController || attempt == VPJ_MAX_ATTEMPTS) {
           throw e;
         }
+        long waitMs = backoffMs + ThreadLocalRandom.current().nextLong(0, VPJ_RETRY_JITTER_MS);
         LOGGER.warn(
             "VPJ attempt {} killed by controller (likely deploy-induced). " + "Retrying after {}s. Cause: {}",
             attempt,
