@@ -138,6 +138,33 @@ public class WhatnotVenicePushJob {
   /** Reserved field name for the simple (JSON blob) schema mode. */
   static final String SIMPLE_VALUE_FIELD = "laser_simple_value";
 
+  /** Entity type values for --entityType. */
+  static final String ENTITY_TYPE_KEY_VALUE = "KEY_VALUE";
+  static final String ENTITY_TYPE_KEY_VALUE_RANGE = "KEY_VALUE_RANGE";
+
+  /**
+   * Fixed Avro value schema for KEY_VALUE_RANGE entities. Two kinds of rows share this schema:
+   * <ul>
+   *   <li><b>Data row</b> (key = {@code "<source>#<yyyy-MM-dd>"}): {@code items} populated,
+   *       {@code available_dates} null.</li>
+   *   <li><b>Manifest row</b> (key = bare {@code "<source>"}): {@code available_dates} populated,
+   *       {@code items} null. Used by the client to enumerate days that exist for a key when the
+   *       requested range is too wide to fan out blindly.</li>
+   * </ul>
+   * sort_key is long seconds since epoch (UTC). available_dates are "yyyy-MM-dd" strings.
+   */
+  static final String RANGE_ENTITY_VALUE_SCHEMA =
+      "{\"type\":\"record\",\"name\":\"RangeValue\"," + "\"namespace\":\"com.whatnot.venice\",\"fields\":["
+          + "{\"name\":\"items\",\"type\":[\"null\",{\"type\":\"array\",\"items\":{\"type\":\"record\","
+          + "\"name\":\"RangeItem\",\"fields\":["
+          + "{\"name\":\"sort_key\",\"type\":\"long\"},{\"name\":\"fields\",\"type\":\"string\"}]}}],\"default\":null},"
+          + "{\"name\":\"available_dates\",\"type\":[\"null\",{\"type\":\"array\",\"items\":\"string\"}],"
+          + "\"default\":null}]}";
+
+  /** Timestamp rendering for JSON value fields. Shared by the simple-schema and range paths so
+   * timestamps look identical across store types. Paired with spark.sql.session.timeZone=UTC. */
+  static final String JSON_TIMESTAMP_FORMAT = "yyyy-MM-dd HH:mm:ss.SSS";
+
   /**
    * Returns the default simple value schema: a record with a single nullable string field.
    * This is used when no --valueSchema is provided.
@@ -177,9 +204,18 @@ public class WhatnotVenicePushJob {
     String snowflakePrivateKey = getSecret(SNOWFLAKE_SECRET_NAME);
     String pemKey = formatPrivateKey(snowflakePrivateKey);
 
-    // Resolve value schema: use --valueSchema if provided, otherwise default to simple schema
+    boolean rangeMode = ENTITY_TYPE_KEY_VALUE_RANGE.equals(jobArgs.entityType);
+    LOGGER.info("Entity type: {} (rangeMode={})", jobArgs.entityType, rangeMode);
+
+    // Resolve value schema:
+    // - KEY_VALUE_RANGE → fixed RangeEntityValue schema (per-entity fields live in JSON "fields")
+    // - --valueSchema → user-supplied
+    // - default → simple (single laser_simple_value JSON-blob field)
     String valueSchemaStr;
-    if (jobArgs.valueSchema != null) {
+    if (rangeMode) {
+      valueSchemaStr = RANGE_ENTITY_VALUE_SCHEMA;
+      LOGGER.info("Using fixed RangeEntityValue schema");
+    } else if (jobArgs.valueSchema != null) {
       valueSchemaStr = jobArgs.valueSchema;
       LOGGER.info("Using provided value schema");
     } else {
@@ -205,11 +241,21 @@ public class WhatnotVenicePushJob {
     List<String> valueFields = Arrays.asList(jobArgs.valueFields.split(","));
     LOGGER.info("Value fields (from args): {}", valueFields);
 
+    // For range entities, ensure the sort key is fetched from Snowflake.
+    if (rangeMode && valueFields.stream().noneMatch(f -> f.equalsIgnoreCase(jobArgs.sortKeyField))) {
+      valueFields = new ArrayList<>(valueFields);
+      valueFields.add(jobArgs.sortKeyField);
+      LOGGER.info("Auto-added sort key '{}' to valueFields (now: {})", jobArgs.sortKeyField, valueFields);
+    }
+
     Schema combinedSchema = buildCombinedSchema(schemaInfo.keySchemaStr, valueSchemaStr);
     LOGGER.info("Combined Avro schema:\n{}", combinedSchema.toString(true));
 
     // Read from Snowflake via Spark connector
-    SparkSession spark = SparkSession.builder().appName("Whatnot Venice Push Job").getOrCreate();
+    SparkSession spark = SparkSession.builder()
+        .appName("Whatnot Venice Push Job")
+        .config("spark.sql.session.timeZone", "UTC")
+        .getOrCreate();
 
     String selectQuery = buildSelectQuery(
         jobArgs.sfDatabase,
@@ -235,77 +281,89 @@ public class WhatnotVenicePushJob {
     LOGGER.info("Snowflake data loaded. Columns: {}", Arrays.toString(rawDf.columns()));
     LOGGER.info("Snowflake DataFrame schema:\n{}", rawDf.schema().treeString());
 
-    // Assemble value columns into JSON (skips nulls, same behavior as object_construct in SF).
-    // Snowflake VARIANT/ARRAY/OBJECT columns all map to StringType in Spark but contain raw JSON.
-    // We query INFORMATION_SCHEMA.COLUMNS to identify them, then splice their values in as-is
-    // instead of passing them through to_json (which would quote-escape the JSON string, producing \n for newlines).
-    String colList = valueFields.stream().map(f -> "'" + f.toUpperCase() + "'").collect(Collectors.joining(","));
-    String typeQuery = "SELECT COLUMN_NAME, DATA_TYPE FROM " + jobArgs.sfDatabase + ".INFORMATION_SCHEMA.COLUMNS"
-        + " WHERE TABLE_SCHEMA = '" + jobArgs.sfSchema + "' AND TABLE_NAME = '" + jobArgs.sfTable.toUpperCase() + "'"
-        + " AND COLUMN_NAME IN (" + colList + ")" + " AND DATA_TYPE IN ('VARIANT', 'ARRAY', 'OBJECT')";
-    LOGGER.info("Querying SF column types:\n{}", typeQuery);
-
-    Set<String> variantCols = new HashSet<>();
-    Row[] typeRows = (Row[]) spark.read()
-        .format("net.snowflake.spark.snowflake")
-        .options(sfOptions)
-        .option("query", typeQuery)
-        .load()
-        .collect();
-    for (Row row: typeRows) {
-      variantCols.add(row.getString(0).toLowerCase());
-    }
-    LOGGER.info("Variant columns detected: {}", variantCols);
-
-    // Split value fields into simple (to_json handles them) and variant (raw JSON, spliced in as-is)
-    List<String> simpleCols = new ArrayList<>();
-    List<String> variantFields = new ArrayList<>();
-    for (String field: valueFields) {
-      if (variantCols.contains(field)) {
-        variantFields.add(field);
-      } else {
-        simpleCols.add(field);
-      }
-    }
-
-    // Build JSON for simple columns via to_json, then splice in variant columns as raw JSON.
-    // concat_ws naturally skips null parts, giving us null-omission for free.
-    Map<String, String> jsonOptions = new HashMap<>();
-    jsonOptions.put("timestampFormat", "yyyy-MM-dd HH:mm:ss.SSS");
-
-    List<Column> jsonParts = new ArrayList<>();
-
-    // Simple columns: to_json(struct(...)) → {"a":1,"b":"x"}, strip outer {} to get inner part
-    if (!simpleCols.isEmpty()) {
-      Column[] simpleArr = simpleCols.stream().map(functions::col).toArray(Column[]::new);
-      Column simpleJson = to_json(struct(simpleArr), jsonOptions);
-      Column simpleInner = regexp_replace(simpleJson, "^\\{|\\}$", "");
-      // Make empty string null so concat_ws skips it when all simple cols are null
-      jsonParts.add(when(simpleInner.equalTo(lit("")), lit(null)).otherwise(simpleInner));
-    }
-
-    // Variant columns: embed raw JSON value, skip if null
-    for (String field: variantFields) {
-      Column raw = when(col(field).isNotNull(), concat(lit("\"" + field + "\":"), col(field)));
-      jsonParts.add(raw);
-    }
-
-    Column jsonValue = concat(lit("{"), concat_ws(",", jsonParts.toArray(new Column[0])), lit("}"));
-
     Dataset<Row> df;
-    if (simpleMode) {
-      // Value side: a record with a single laser_simple_value field holding the JSON string verbatim.
-      df = rawDf
+    if (rangeMode) {
+      // Range entities: emit data rows (one per (key, day)) AND manifest rows (one per source key
+      // listing the days that exist). Both share the RangeValue schema.
+      Dataset<Row> ranged = applyRangeGrouping(spark, rawDf, jobArgs.sortKeyField, valueFields);
+      df = ranged
           .select(
-              struct(col("KEY").alias("key"), struct(jsonValue.alias(SIMPLE_VALUE_FIELD)).alias("value")).alias("row"))
+              struct(
+                  col("KEY").alias("key"),
+                  struct(col("items").alias("items"), col("available_dates").alias("available_dates")).alias("value"))
+                      .alias("row"))
           .select("row.*");
     } else {
-      // Value side: parse the assembled JSON into a typed struct matching the value schema.
-      StructType valueSparkSchema = (StructType) SchemaConverters.toSqlType(valueSchema).dataType();
-      LOGGER.info("Spark value schema (complex mode):\n{}", valueSparkSchema.treeString());
-      df = rawDf
-          .select(struct(col("KEY").alias("key"), from_json(jsonValue, valueSparkSchema).alias("value")).alias("row"))
-          .select("row.*");
+      // Assemble value columns into JSON (skips nulls, same behavior as object_construct in SF).
+      // Snowflake VARIANT/ARRAY/OBJECT columns all map to StringType in Spark but contain raw JSON.
+      // We query INFORMATION_SCHEMA.COLUMNS to identify them, then splice their values in as-is
+      // instead of passing them through to_json (which would quote-escape the JSON string, producing \n for newlines).
+      String colList = valueFields.stream().map(f -> "'" + f.toUpperCase() + "'").collect(Collectors.joining(","));
+      String typeQuery = "SELECT COLUMN_NAME, DATA_TYPE FROM " + jobArgs.sfDatabase + ".INFORMATION_SCHEMA.COLUMNS"
+          + " WHERE TABLE_SCHEMA = '" + jobArgs.sfSchema + "' AND TABLE_NAME = '" + jobArgs.sfTable.toUpperCase() + "'"
+          + " AND COLUMN_NAME IN (" + colList + ")" + " AND DATA_TYPE IN ('VARIANT', 'ARRAY', 'OBJECT')";
+      LOGGER.info("Querying SF column types:\n{}", typeQuery);
+
+      Set<String> variantCols = new HashSet<>();
+      Row[] typeRows = (Row[]) spark.read()
+          .format("net.snowflake.spark.snowflake")
+          .options(sfOptions)
+          .option("query", typeQuery)
+          .load()
+          .collect();
+      for (Row row: typeRows) {
+        variantCols.add(row.getString(0).toLowerCase());
+      }
+      LOGGER.info("Variant columns detected: {}", variantCols);
+
+      // Split value fields into simple (to_json handles them) and variant (raw JSON, spliced in as-is)
+      List<String> simpleCols = new ArrayList<>();
+      List<String> variantFields = new ArrayList<>();
+      for (String field: valueFields) {
+        if (variantCols.contains(field)) {
+          variantFields.add(field);
+        } else {
+          simpleCols.add(field);
+        }
+      }
+
+      // Build JSON for simple columns via to_json, then splice in variant columns as raw JSON.
+      // concat_ws naturally skips null parts, giving us null-omission for free.
+      Map<String, String> jsonOptions = new HashMap<>();
+      jsonOptions.put("timestampFormat", JSON_TIMESTAMP_FORMAT);
+
+      List<Column> jsonParts = new ArrayList<>();
+
+      // Simple columns: to_json(struct(...)) → {"a":1,"b":"x"}, strip outer {} to get inner part
+      if (!simpleCols.isEmpty()) {
+        Column[] simpleArr = simpleCols.stream().map(functions::col).toArray(Column[]::new);
+        Column simpleJson = to_json(struct(simpleArr), jsonOptions);
+        Column simpleInner = regexp_replace(simpleJson, "^\\{|\\}$", "");
+        // Make empty string null so concat_ws skips it when all simple cols are null
+        jsonParts.add(when(simpleInner.equalTo(lit("")), lit(null)).otherwise(simpleInner));
+      }
+
+      // Variant columns: embed raw JSON value, skip if null
+      for (String field: variantFields) {
+        Column raw = when(col(field).isNotNull(), concat(lit("\"" + field + "\":"), col(field)));
+        jsonParts.add(raw);
+      }
+
+      Column jsonValue = concat(lit("{"), concat_ws(",", jsonParts.toArray(new Column[0])), lit("}"));
+
+      if (simpleMode) {
+        // Value side: a record with a single laser_simple_value field holding the JSON string verbatim.
+        df = rawDf.select(
+            struct(col("KEY").alias("key"), struct(jsonValue.alias(SIMPLE_VALUE_FIELD)).alias("value")).alias("row"))
+            .select("row.*");
+      } else {
+        // Value side: parse the assembled JSON into a typed struct matching the value schema.
+        StructType valueSparkSchema = (StructType) SchemaConverters.toSqlType(valueSchema).dataType();
+        LOGGER.info("Spark value schema (complex mode):\n{}", valueSparkSchema.treeString());
+        df = rawDf
+            .select(struct(col("KEY").alias("key"), from_json(jsonValue, valueSparkSchema).alias("value")).alias("row"))
+            .select("row.*");
+      }
     }
 
     // Write Avro files to S3
@@ -347,6 +405,93 @@ public class WhatnotVenicePushJob {
         backoffMs = Math.min(backoffMs * 2, VPJ_RETRY_MAX_BACKOFF_MS);
       }
     }
+  }
+
+  /**
+   * Emits two kinds of Venice rows per source key:
+   * <ul>
+   *   <li><b>Data row</b> per {@code (KEY, day(sortKey))}: key = {@code "<KEY>#<yyyy-MM-dd>"},
+   *       {@code items} = sort_key-ascending array of {sort_key:long_seconds, fields:json},
+   *       {@code available_dates} = null.</li>
+   *   <li><b>Manifest row</b> per source key: key = bare {@code "<KEY>"}, {@code items} = null,
+   *       {@code available_dates} = sorted array of the days that exist for this key. Used by
+   *       the client to enumerate existing days for wide-range queries.</li>
+   * </ul>
+   * Day bucket is UTC. The sortKeyField column is excluded from the per-item fields JSON.
+   *
+   * <p>Output schema: {@code (KEY string, items array<struct<sort_key:bigint,fields:string>>,
+   * available_dates array<string>)}.
+   */
+  static Dataset<Row> applyRangeGrouping(
+      SparkSession spark,
+      Dataset<Row> rawDf,
+      String sortKeyField,
+      List<String> valueFields) {
+    LOGGER.info(
+        "Grouping {} value columns by (KEY, day({})) into RangeValue data + manifest rows",
+        valueFields.size(),
+        sortKeyField);
+    rawDf.createOrReplaceTempView("raw_src");
+
+    String innerFieldsExpr = valueFields.stream()
+        .filter(f -> !f.equalsIgnoreCase(sortKeyField))
+        .map(f -> "'" + f + "', " + f)
+        .collect(Collectors.joining(", "));
+    if (innerFieldsExpr.isEmpty()) {
+      throw new IllegalArgumentException(
+          "valueFields must include at least one non-sort-key field; got only the sort key");
+    }
+
+    String dayExpr = "date_format(" + sortKeyField + ", 'yyyy-MM-dd')";
+    String sortKeyAsSeconds = "unix_seconds(cast(" + sortKeyField + " as timestamp))";
+    String fieldsJson =
+        "to_json(named_struct(" + innerFieldsExpr + "), map('timestampFormat', '" + JSON_TIMESTAMP_FORMAT + "'))";
+
+    // Step 1: group source rows by (KEY, day). Keep the source key and the day around as
+    // separate columns so we can derive manifest rows from the same intermediate.
+    String groupedSql = String.join(
+        "\n",
+        "SELECT",
+        "  KEY AS source_key,",
+        "  " + dayExpr + " AS day,",
+        "  sort_array(",
+        "    collect_list(",
+        "      named_struct(",
+        "        'sort_key', " + sortKeyAsSeconds + ",",
+        "        'fields',   " + fieldsJson,
+        "      )",
+        "    ),",
+        "    true",
+        "  ) AS items",
+        "FROM raw_src",
+        "WHERE KEY IS NOT NULL AND " + sortKeyField + " IS NOT NULL",
+        "GROUP BY source_key, day");
+    LOGGER.info("Per-(key, day) grouping SparkSQL:\n{}", groupedSql);
+    Dataset<Row> grouped = spark.sql(groupedSql).cache();
+    grouped.createOrReplaceTempView("grouped");
+
+    // Step 2a: data rows — one per (source_key, day).
+    String dataSql = String.join(
+        "\n",
+        "SELECT",
+        "  concat(source_key, '#', day) AS KEY,",
+        "  items AS items,",
+        "  cast(NULL AS array<string>) AS available_dates",
+        "FROM grouped");
+
+    // Step 2b: manifest rows — one per source_key, listing the days that exist.
+    String manifestSql = String.join(
+        "\n",
+        "SELECT",
+        "  source_key AS KEY,",
+        "  cast(NULL AS array<struct<sort_key:bigint,fields:string>>) AS items,",
+        "  sort_array(collect_set(day)) AS available_dates",
+        "FROM grouped",
+        "GROUP BY source_key");
+
+    Dataset<Row> dataRows = spark.sql(dataSql);
+    Dataset<Row> manifestRows = spark.sql(manifestSql);
+    return dataRows.unionByName(manifestRows);
   }
 
   /**
@@ -514,7 +659,9 @@ public class WhatnotVenicePushJob {
         argMap.get("--s3BasePath"),
         Integer.parseInt(argMap.getOrDefault("--limit", "-1")),
         Boolean.parseBoolean(argMap.getOrDefault("--allowDuplicateKey", "false")),
-        Boolean.parseBoolean(argMap.getOrDefault("--createStoreIfNotExists", "false")));
+        Boolean.parseBoolean(argMap.getOrDefault("--createStoreIfNotExists", "false")),
+        argMap.getOrDefault("--entityType", ENTITY_TYPE_KEY_VALUE),
+        argMap.get("--sortKey"));
   }
 
   private static String getSecret(String secretName) {
@@ -576,7 +723,8 @@ public class WhatnotVenicePushJob {
     private static final String USAGE = "Usage: --controllerUrl <url> --storeName <store> "
         + "--sfTable <database>.<schema>.<table> " + "--keyField <field> --valueFields <f1,f2,...> "
         + "[--clusterName <cluster>] [--valueSchema <json>] " + "[--s3BasePath <s3://bucket/>] [--limit <n>] "
-        + "[--allowDuplicateKey <true|false>] [--createStoreIfNotExists <true|false>]";
+        + "[--allowDuplicateKey <true|false>] [--createStoreIfNotExists <true|false>] "
+        + "[--entityType KEY_VALUE|KEY_VALUE_RANGE] [--sortKey <field>]";
 
     final String controllerUrl;
     final String clusterName;
@@ -591,6 +739,8 @@ public class WhatnotVenicePushJob {
     final int limit; // -1 = no limit
     final boolean allowDuplicateKey;
     final boolean createStoreIfNotExists;
+    final String entityType; // KEY_VALUE (default) or KEY_VALUE_RANGE
+    final String sortKeyField; // required when entityType=KEY_VALUE_RANGE
 
     JobArgs(
         String controllerUrl,
@@ -605,10 +755,29 @@ public class WhatnotVenicePushJob {
         String s3BasePath,
         int limit,
         boolean allowDuplicateKey,
-        boolean createStoreIfNotExists) {
+        boolean createStoreIfNotExists,
+        String entityType,
+        String sortKeyField) {
       if (controllerUrl == null || storeName == null || sfTable == null || keyField == null || valueFields == null
           || s3BasePath == null) {
         throw new IllegalArgumentException("Missing required arguments. " + USAGE);
+      }
+      if (!ENTITY_TYPE_KEY_VALUE.equals(entityType) && !ENTITY_TYPE_KEY_VALUE_RANGE.equals(entityType)) {
+        throw new IllegalArgumentException(
+            "--entityType must be " + ENTITY_TYPE_KEY_VALUE + " or " + ENTITY_TYPE_KEY_VALUE_RANGE + ", got: "
+                + entityType);
+      }
+      if (ENTITY_TYPE_KEY_VALUE_RANGE.equals(entityType)) {
+        if (sortKeyField == null) {
+          throw new IllegalArgumentException("--sortKey is required when --entityType=KEY_VALUE_RANGE");
+        }
+        if (allowDuplicateKey) {
+          throw new IllegalArgumentException("--allowDuplicateKey is not supported for --entityType=KEY_VALUE_RANGE");
+        }
+        if (valueSchema != null) {
+          throw new IllegalArgumentException(
+              "--valueSchema is not allowed for --entityType=KEY_VALUE_RANGE (schema is fixed)");
+        }
       }
       this.controllerUrl = controllerUrl;
       this.clusterName = clusterName;
@@ -623,6 +792,8 @@ public class WhatnotVenicePushJob {
       this.limit = limit;
       this.allowDuplicateKey = allowDuplicateKey;
       this.createStoreIfNotExists = createStoreIfNotExists;
+      this.entityType = entityType;
+      this.sortKeyField = sortKeyField;
     }
   }
 
