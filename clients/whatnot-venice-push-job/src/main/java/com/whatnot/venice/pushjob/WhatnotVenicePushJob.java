@@ -245,19 +245,21 @@ public class WhatnotVenicePushJob {
         simpleMode ? "SIMPLE (laser_simple_value)" : "COMPLEX (typed fields)",
         simpleMode);
 
-    List<String> valueFields = Arrays.asList(jobArgs.valueFields.split(","));
-    LOGGER.info("Value fields (from args): {}", valueFields);
+    // Exactly the fields the user listed — emitted verbatim into the value (range `fields` / simple value).
+    List<String> emitFields = Arrays.asList(jobArgs.valueFields.split(","));
+    LOGGER.info("Value fields (from args): {}", emitFields);
 
-    // The user-listed fields are emitted verbatim into the value (range `fields` / simple value).
-    // For range entities the sort key is additionally fetched (auto-added below) so it can be encoded
-    // as the numeric sort_key, but it only appears inside `fields` if the user listed it explicitly.
-    List<String> emitFields = valueFields;
-
-    // For range entities, ensure the sort key column is fetched from Snowflake.
-    if (rangeMode && valueFields.stream().noneMatch(f -> f.equalsIgnoreCase(jobArgs.sortKeyField))) {
-      valueFields = new ArrayList<>(valueFields);
-      valueFields.add(jobArgs.sortKeyField);
-      LOGGER.info("Auto-added sort key '{}' to fetched columns (now: {})", jobArgs.sortKeyField, valueFields);
+    // Columns to fetch from Snowflake. For range entities the numeric sort_key is computed from the
+    // sort-key column, so it must be fetched; add it to the fetch set when the user didn't list it.
+    // This never changes what's emitted — the sort key only appears in `fields` if it's in emitFields.
+    List<String> fetchFields = emitFields;
+    if (rangeMode && emitFields.stream().noneMatch(f -> f.equalsIgnoreCase(jobArgs.sortKeyField))) {
+      fetchFields = new ArrayList<>(emitFields);
+      fetchFields.add(jobArgs.sortKeyField);
+      LOGGER.info(
+          "Sort key '{}' not in --valueFields; fetching it for sort_key ordering only (fetch cols: {})",
+          jobArgs.sortKeyField,
+          fetchFields);
     }
 
     Schema combinedSchema = buildCombinedSchema(schemaInfo.keySchemaStr, valueSchemaStr);
@@ -274,7 +276,7 @@ public class WhatnotVenicePushJob {
         jobArgs.sfSchema,
         jobArgs.sfTable,
         jobArgs.keyField,
-        valueFields,
+        fetchFields,
         jobArgs.limit);
     LOGGER.info("Snowflake query:\n{}", selectQuery);
 
@@ -295,7 +297,7 @@ public class WhatnotVenicePushJob {
 
     // Snowflake VARIANT/ARRAY/OBJECT columns map to StringType in Spark but hold raw JSON; we must
     // splice them in as-is rather than quote-escape them. Detect them once for both code paths.
-    Set<String> variantCols = detectVariantColumns(spark, sfOptions, jobArgs, valueFields);
+    Set<String> variantCols = detectVariantColumns(spark, sfOptions, jobArgs, fetchFields);
 
     Dataset<Row> df;
     if (rangeMode) {
