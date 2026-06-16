@@ -248,11 +248,16 @@ public class WhatnotVenicePushJob {
     List<String> valueFields = Arrays.asList(jobArgs.valueFields.split(","));
     LOGGER.info("Value fields (from args): {}", valueFields);
 
-    // For range entities, ensure the sort key is fetched from Snowflake.
+    // The user-listed fields are emitted verbatim into the value (range `fields` / simple value).
+    // For range entities the sort key is additionally fetched (auto-added below) so it can be encoded
+    // as the numeric sort_key, but it only appears inside `fields` if the user listed it explicitly.
+    List<String> emitFields = valueFields;
+
+    // For range entities, ensure the sort key column is fetched from Snowflake.
     if (rangeMode && valueFields.stream().noneMatch(f -> f.equalsIgnoreCase(jobArgs.sortKeyField))) {
       valueFields = new ArrayList<>(valueFields);
       valueFields.add(jobArgs.sortKeyField);
-      LOGGER.info("Auto-added sort key '{}' to valueFields (now: {})", jobArgs.sortKeyField, valueFields);
+      LOGGER.info("Auto-added sort key '{}' to fetched columns (now: {})", jobArgs.sortKeyField, valueFields);
     }
 
     Schema combinedSchema = buildCombinedSchema(schemaInfo.keySchemaStr, valueSchemaStr);
@@ -296,14 +301,9 @@ public class WhatnotVenicePushJob {
     if (rangeMode) {
       // Range entities: emit data rows (one per (key, day)) AND manifest rows (one per source key
       // listing the days that exist). Both share the RangeValue schema. The per-item `fields` JSON
-      // is assembled with the same variant-aware logic as the simple path.
-      List<String> fieldCols =
-          valueFields.stream().filter(f -> !f.equalsIgnoreCase(jobArgs.sortKeyField)).collect(Collectors.toList());
-      if (fieldCols.isEmpty()) {
-        throw new IllegalArgumentException(
-            "valueFields must include at least one non-sort-key field; got only the sort key");
-      }
-      Dataset<Row> rawWithFields = rawDf.withColumn(RANGE_FIELDS_COL, buildValueJsonColumn(fieldCols, variantCols));
+      // holds exactly the user-listed value fields (assembled with the same variant-aware logic as
+      // the simple path); the sort key is encoded separately as the numeric sort_key.
+      Dataset<Row> rawWithFields = rawDf.withColumn(RANGE_FIELDS_COL, buildValueJsonColumn(emitFields, variantCols));
       Dataset<Row> ranged = applyRangeGrouping(spark, rawWithFields, jobArgs.sortKeyField, RANGE_FIELDS_COL);
       df = ranged
           .select(
@@ -313,7 +313,7 @@ public class WhatnotVenicePushJob {
                       .alias("row"))
           .select("row.*");
     } else {
-      Column jsonValue = buildValueJsonColumn(valueFields, variantCols);
+      Column jsonValue = buildValueJsonColumn(emitFields, variantCols);
       if (simpleMode) {
         // Value side: a record with a single laser_simple_value field holding the JSON string verbatim.
         df = rawDf.select(
