@@ -151,14 +151,18 @@ public class WhatnotVenicePushJob {
    *       {@code items} null. Used by the client to enumerate days that exist for a key when the
    *       requested range is too wide to fan out blindly.</li>
    * </ul>
-   * sort_key is long seconds since epoch (UTC). available_dates are "yyyy-MM-dd" strings.
+   * sort_key is long seconds since epoch (UTC). available_dates entries are RangeDate records
+   * {date: "yyyy-MM-dd", item_count: int} — date forms "<key>#<date>" directly, item_count is the
+   * number of items in that day's bucket (lets the client size the fan-out before fetching).
    */
   static final String RANGE_ENTITY_VALUE_SCHEMA =
       "{\"type\":\"record\",\"name\":\"RangeValue\"," + "\"namespace\":\"com.whatnot.venice\",\"fields\":["
           + "{\"name\":\"items\",\"type\":[\"null\",{\"type\":\"array\",\"items\":{\"type\":\"record\","
           + "\"name\":\"RangeItem\",\"fields\":["
           + "{\"name\":\"sort_key\",\"type\":\"long\"},{\"name\":\"fields\",\"type\":\"string\"}]}}],\"default\":null},"
-          + "{\"name\":\"available_dates\",\"type\":[\"null\",{\"type\":\"array\",\"items\":\"string\"}],"
+          + "{\"name\":\"available_dates\",\"type\":[\"null\",{\"type\":\"array\",\"items\":{\"type\":\"record\","
+          + "\"name\":\"RangeDate\",\"fields\":["
+          + "{\"name\":\"date\",\"type\":\"string\"},{\"name\":\"item_count\",\"type\":\"int\"}]}}],"
           + "\"default\":null}]}";
 
   /** Timestamp rendering for JSON value fields. Shared by the simple-schema and range paths so
@@ -414,13 +418,14 @@ public class WhatnotVenicePushJob {
    *       {@code items} = sort_key-ascending array of {sort_key:long_seconds, fields:json},
    *       {@code available_dates} = null.</li>
    *   <li><b>Manifest row</b> per source key: key = bare {@code "<KEY>"}, {@code items} = null,
-   *       {@code available_dates} = sorted array of the days that exist for this key. Used by
-   *       the client to enumerate existing days for wide-range queries.</li>
+   *       {@code available_dates} = date-sorted array of {date:"yyyy-MM-dd", item_count:int} for
+   *       each day that exists. Lets the client enumerate existing days and size the fan-out for
+   *       wide-range queries.</li>
    * </ul>
    * Day bucket is UTC. The sortKeyField column is excluded from the per-item fields JSON.
    *
    * <p>Output schema: {@code (KEY string, items array<struct<sort_key:bigint,fields:string>>,
-   * available_dates array<string>)}.
+   * available_dates array<struct<date:string,item_count:int>>)}.
    */
   static Dataset<Row> applyRangeGrouping(
       SparkSession spark,
@@ -476,16 +481,17 @@ public class WhatnotVenicePushJob {
         "SELECT",
         "  concat(source_key, '#', day) AS KEY,",
         "  items AS items,",
-        "  cast(NULL AS array<string>) AS available_dates",
+        "  cast(NULL AS array<struct<date:string,item_count:int>>) AS available_dates",
         "FROM grouped");
 
-    // Step 2b: manifest rows — one per source_key, listing the days that exist.
+    // Step 2b: manifest rows — one per source_key, listing each day that exists plus its item count.
+    // sort_array orders the struct array by its first field (date), i.e. chronologically.
     String manifestSql = String.join(
         "\n",
         "SELECT",
         "  source_key AS KEY,",
         "  cast(NULL AS array<struct<sort_key:bigint,fields:string>>) AS items,",
-        "  sort_array(collect_set(day)) AS available_dates",
+        "  sort_array(collect_list(named_struct('date', day, 'item_count', size(items)))) AS available_dates",
         "FROM grouped",
         "GROUP BY source_key");
 
