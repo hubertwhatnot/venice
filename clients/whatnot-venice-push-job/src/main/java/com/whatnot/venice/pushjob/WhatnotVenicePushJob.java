@@ -151,18 +151,18 @@ public class WhatnotVenicePushJob {
    *       {@code items} null. Used by the client to enumerate days that exist for a key when the
    *       requested range is too wide to fan out blindly.</li>
    * </ul>
-   * sort_key is long seconds since epoch (UTC). available_dates entries are RangeDate records
-   * {date: "yyyy-MM-dd", item_count: int} — date forms "<key>#<date>" directly, item_count is the
-   * number of items in that day's bucket (lets the client size the fan-out before fetching).
+   * sort_key is long seconds since epoch (UTC). available_dates is a map of "yyyy-MM-dd" date ->
+   * item_count: the key set tells the client which "<key>#<date>" data rows exist, and the value is
+   * the (approximate) number of items in that day's bucket for fan-out sizing. A map (vs an array of
+   * records) keys on the date, so RT/hybrid partial updates can upsert a single day without
+   * duplicating it.
    */
   static final String RANGE_ENTITY_VALUE_SCHEMA =
       "{\"type\":\"record\",\"name\":\"RangeValue\"," + "\"namespace\":\"com.whatnot.venice\",\"fields\":["
           + "{\"name\":\"items\",\"type\":[\"null\",{\"type\":\"array\",\"items\":{\"type\":\"record\","
           + "\"name\":\"RangeItem\",\"fields\":["
           + "{\"name\":\"sort_key\",\"type\":\"long\"},{\"name\":\"fields\",\"type\":\"string\"}]}}],\"default\":null},"
-          + "{\"name\":\"available_dates\",\"type\":[\"null\",{\"type\":\"array\",\"items\":{\"type\":\"record\","
-          + "\"name\":\"RangeDate\",\"fields\":["
-          + "{\"name\":\"date\",\"type\":\"string\"},{\"name\":\"item_count\",\"type\":\"int\"}]}}],"
+          + "{\"name\":\"available_dates\",\"type\":[\"null\",{\"type\":\"map\",\"values\":\"int\"}],"
           + "\"default\":null}]}";
 
   /** Timestamp rendering for JSON value fields. Shared by the simple-schema and range paths so
@@ -451,15 +451,14 @@ public class WhatnotVenicePushJob {
    *       {@code items} = sort_key-ascending array of {sort_key:long_seconds, fields:json},
    *       {@code available_dates} = null.</li>
    *   <li><b>Manifest row</b> per source key: key = bare {@code "<KEY>"}, {@code items} = null,
-   *       {@code available_dates} = date-sorted array of {date:"yyyy-MM-dd", item_count:int} for
-   *       each day that exists. Lets the client enumerate existing days and size the fan-out for
-   *       wide-range queries.</li>
+   *       {@code available_dates} = map of "yyyy-MM-dd" -> item_count for each day that exists. Lets
+   *       the client enumerate existing days and size the fan-out for wide-range queries.</li>
    * </ul>
    * Day bucket is UTC. {@code fieldsCol} is a precomputed column holding the per-row {@code fields}
    * JSON (assembled by {@link #buildValueJsonColumn}, sort key already excluded).
    *
    * <p>Output schema: {@code (KEY string, items array<struct<sort_key:bigint,fields:string>>,
-   * available_dates array<struct<date:string,item_count:int>>)}.
+   * available_dates map<string,int>)}.
    */
   static Dataset<Row> applyRangeGrouping(
       SparkSession spark,
@@ -501,17 +500,17 @@ public class WhatnotVenicePushJob {
         "SELECT",
         "  concat(source_key, '#', day) AS KEY,",
         "  items AS items,",
-        "  cast(NULL AS array<struct<date:string,item_count:int>>) AS available_dates",
+        "  cast(NULL AS map<string,int>) AS available_dates",
         "FROM grouped");
 
-    // Step 2b: manifest rows — one per source_key, listing each day that exists plus its item count.
-    // sort_array orders the struct array by its first field (date), i.e. chronologically.
+    // Step 2b: manifest rows — one per source_key: a map of day -> item count for every day that
+    // exists. Each (source_key, day) is one row in `grouped`, so the days are already unique.
     String manifestSql = String.join(
         "\n",
         "SELECT",
         "  source_key AS KEY,",
         "  cast(NULL AS array<struct<sort_key:bigint,fields:string>>) AS items,",
-        "  sort_array(collect_list(named_struct('date', day, 'item_count', size(items)))) AS available_dates",
+        "  map_from_entries(collect_list(named_struct('date', day, 'count', size(items)))) AS available_dates",
         "FROM grouped",
         "GROUP BY source_key");
 
