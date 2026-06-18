@@ -143,10 +143,8 @@ public class WhatnotVenicePushJob {
   static final String SIMPLE_VALUE_FIELD = "laser_simple_value";
 
   /**
-   * Reserved name used for BOTH the Venice key and the Avro field carrying store-level push
-   * metadata. Simple stores hold the metadata JSON in {@link #SIMPLE_VALUE_FIELD} (since that's the sole field).
-   * Complex and range stores carry it in a nullable string field, METADATA_RESERVED. 
-   * The metadata row itself lives under the Venice key of the same name (namely METADATA_RESRVED).
+   * Reserved name used for BOTH the key and the Avro field name carrying store metadata.
+   * (Except for simple stores, which hold the metadata in the {@link #SIMPLE_VALUE_FIELD} field, since that's the sole field.)
    */
   static final String METADATA_RESERVED = "__laser_metadata__";
 
