@@ -21,8 +21,6 @@ import com.amazonaws.services.secretsmanager.model.ListSecretsResult;
 import com.amazonaws.services.secretsmanager.model.SecretListEntry;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.NullNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.linkedin.avroutil1.compatibility.AvroCompatibilityHelper;
 import com.linkedin.venice.compression.CompressionStrategy;
@@ -143,8 +141,10 @@ public class WhatnotVenicePushJob {
   static final String SIMPLE_VALUE_FIELD = "laser_simple_value";
 
   /**
-   * Reserved name used for BOTH the key and the Avro field name carrying store metadata.
-   * (Except for simple stores, which hold the metadata in the {@link #SIMPLE_VALUE_FIELD} field, since that's the sole field.)
+   * Reserved Venice key under which the single store-level metadata row is written, in every mode.
+   * The metadata blob always lives in the value's {@link #SIMPLE_VALUE_FIELD} field: simple stores
+   * have it as their sole field, complex schemas are guaranteed to carry it, and the range schema
+   * includes it. (So this is only a key now, not also a field name.)
    */
   static final String METADATA_RESERVED = "__laser_metadata__";
 
@@ -159,12 +159,12 @@ public class WhatnotVenicePushJob {
    * Fixed Avro value schema for KEY_VALUE_RANGE entities. Three kinds of rows share this schema:
    * <ul>
    *   <li><b>Data row</b> (key = {@code "<source>#<yyyy-MM-dd>"}): {@code items} populated,
-   *       {@code available_dates} and the metadata field null.</li>
+   *       {@code available_dates} and {@code laser_simple_value} null.</li>
    *   <li><b>Manifest row</b> (key = bare {@code "<source>"}): {@code available_dates} populated,
-   *       {@code items} and the metadata field null. Used by the client to enumerate days that
-   *       exist for a key when the requested range is too wide to fan out blindly.</li>
-   *   <li><b>Metadata row</b> (key = {@link #METADATA_RESERVED}): the metadata field holds the
-   *       store-level push metadata JSON; {@code items} and {@code available_dates} null.</li>
+   *       {@code items} and {@code laser_simple_value} null. Used by the client to enumerate days
+   *       that exist for a key when the requested range is too wide to fan out blindly.</li>
+   *   <li><b>Metadata row</b> (key = {@link #METADATA_RESERVED}): {@code laser_simple_value} holds
+   *       the store-level push metadata JSON; {@code items} and {@code available_dates} null.</li>
    * </ul>
    * sort_key is long seconds since epoch (UTC). available_dates is a map of "yyyy-MM-dd" date ->
    * item_count: the key set tells the client which "<key>#<date>" data rows exist, and the value is
@@ -178,7 +178,7 @@ public class WhatnotVenicePushJob {
           + "\"name\":\"RangeItem\",\"fields\":["
           + "{\"name\":\"sort_key\",\"type\":\"long\"},{\"name\":\"fields\",\"type\":\"string\"}]}}],\"default\":null},"
           + "{\"name\":\"available_dates\",\"type\":[\"null\",{\"type\":\"map\",\"values\":\"int\"}],"
-          + "\"default\":null}," + "{\"name\":\"" + METADATA_RESERVED
+          + "\"default\":null}," + "{\"name\":\"" + SIMPLE_VALUE_FIELD
           + "\",\"type\":[\"null\",\"string\"],\"default\":null}]}";
 
   /** Timestamp rendering for JSON value fields. Shared by the simple-schema and range paths so
@@ -249,14 +249,13 @@ public class WhatnotVenicePushJob {
     Schema valueSchema = new Schema.Parser().parse(valueSchemaStr);
     boolean simpleMode = isSimpleSchema(valueSchema);
 
-    // A complex store's value schema is user-supplied (--valueSchema) and has no string field to
-    // hold the metadata blob, so inject a reserved nullable one. (Range bakes the field into its
-    // constant schema; simple reuses laser_simple_value.) Done before store creation so a
-    // newly-created store registers the field in its value schema.
-    if (jobArgs.writeMetadata && !rangeMode && !simpleMode) {
-      valueSchemaStr = injectMetadataField(valueSchemaStr);
-      valueSchema = new Schema.Parser().parse(valueSchemaStr);
-      LOGGER.info("Injected reserved '{}' field into complex value schema", METADATA_RESERVED);
+    // Complex stores carry the metadata blob in their guaranteed nullable laser_simple_value field,
+    // so we never modify (or re-register) the user's value schema. Fail loudly if it's somehow
+    // absent rather than silently dropping the metadata (from_json would ignore an unknown field).
+    if (jobArgs.writeMetadata && !rangeMode && !simpleMode && valueSchema.getField(SIMPLE_VALUE_FIELD) == null) {
+      throw new VeniceException(
+          "Complex value schema must contain a nullable '" + SIMPLE_VALUE_FIELD
+              + "' field to carry store metadata; add it or disable --writeMetadata");
     }
 
     ensureStoreExists(jobArgs, valueSchemaStr);
@@ -367,8 +366,7 @@ public class WhatnotVenicePushJob {
     // with this, it will be detected by duplicate-key detection.
     if (metadataJson != null) {
       StructType metaValueSparkSchema = (StructType) SchemaConverters.toSqlType(valueSchema).dataType();
-      String metadataField = simpleMode ? SIMPLE_VALUE_FIELD : METADATA_RESERVED;
-      df = df.unionByName(buildMetadataRow(spark, metaValueSparkSchema, metadataField, metadataJson));
+      df = df.unionByName(buildMetadataRow(spark, metaValueSparkSchema, metadataJson));
       LOGGER.info("Appended metadata row under reserved key '{}'", METADATA_RESERVED);
     }
 
@@ -486,43 +484,6 @@ public class WhatnotVenicePushJob {
   }
 
   /**
-   * Returns {@code valueSchemaStr} with a reserved nullable {@link #METADATA_RESERVED} string field
-   * appended to its top-level fields. Throws if the schema already defines a field by that name
-   * or is not a record with a fields array.
-   */
-  static String injectMetadataField(String valueSchemaStr) {
-    try {
-      ObjectMapper mapper = new ObjectMapper();
-      JsonNode root = mapper.readTree(valueSchemaStr);
-      JsonNode fieldsNode = root.get("fields");
-      if (!root.isObject() || fieldsNode == null || !fieldsNode.isArray()) {
-        throw new VeniceException("Value schema is not a record with a fields array: " + valueSchemaStr);
-      }
-      ArrayNode fields = (ArrayNode) fieldsNode;
-      for (JsonNode f: fields) {
-        if (METADATA_RESERVED.equals(f.path("name").asText())) {
-          throw new VeniceException(
-              "Value schema already defines reserved field '" + METADATA_RESERVED
-                  + "'; rename it or disable --writeMetadata");
-        }
-      }
-      ObjectNode metaField = mapper.createObjectNode();
-      metaField.put("name", METADATA_RESERVED);
-      ArrayNode type = mapper.createArrayNode();
-      type.add("null");
-      type.add("string");
-      metaField.set("type", type);
-      metaField.set("default", NullNode.getInstance());
-      fields.add(metaField);
-      return mapper.writeValueAsString(root);
-    } catch (VeniceException e) {
-      throw e;
-    } catch (Exception e) {
-      throw new VeniceException("Failed to inject reserved metadata field into value schema", e);
-    }
-  }
-
-  /**
    * Fetches store-level push metadata for the source table from Snowflake INFORMATION_SCHEMA and
    * returns it as a compact JSON object string, or {@code null} if no row matches or the lookup
    * fails (metadata is best-effort and must never fail the push). {@code last_altered} is rendered
@@ -578,21 +539,15 @@ public class WhatnotVenicePushJob {
   }
 
   /**
-   * Builds the single metadata row: Venice key {@link #METADATA_RESERVED} in every mode (simple, complex, and range)
-   * Value matches {@code valueSparkSchema}, where the metadata JSON is placed in {@code metadataField}
-   * and all other value fields are null. {@code metadataField} is the value schema's string field
-   * for the blob: {@code laser_simple_value} for simple stores (the only field available), and the injected
-   * {@link #METADATA_RESERVED} field for complex and range stores. Reuses from_json so the value
-   * struct matches the data rows exactly for unionByName.
+   * Builds the single metadata row: Venice key {@link #METADATA_RESERVED} in every mode (simple,
+   * complex, and range). Value matches {@code valueSparkSchema}, with the metadata JSON placed in
+   * the {@link #SIMPLE_VALUE_FIELD} field and all other value fields null. Reuses from_json so the
+   * value struct matches the data rows exactly for unionByName.
    */
-  private static Dataset<Row> buildMetadataRow(
-      SparkSession spark,
-      StructType valueSparkSchema,
-      String metadataField,
-      String metadataJson) {
+  private static Dataset<Row> buildMetadataRow(SparkSession spark, StructType valueSparkSchema, String metadataJson) {
     String valueJson;
     try {
-      valueJson = new ObjectMapper().writeValueAsString(Collections.singletonMap(metadataField, metadataJson));
+      valueJson = new ObjectMapper().writeValueAsString(Collections.singletonMap(SIMPLE_VALUE_FIELD, metadataJson));
     } catch (Exception e) {
       throw new VeniceException("Failed to build metadata row value JSON", e);
     }
