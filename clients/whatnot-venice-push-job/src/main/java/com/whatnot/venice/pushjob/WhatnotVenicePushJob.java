@@ -141,10 +141,8 @@ public class WhatnotVenicePushJob {
   static final String SIMPLE_VALUE_FIELD = "laser_simple_value";
 
   /**
-   * Reserved Venice key under which the single store-level metadata row is written, in every mode.
-   * The metadata blob always lives in the value's {@link #SIMPLE_VALUE_FIELD} field: simple stores
-   * have it as their sole field, complex schemas are guaranteed to carry it, and the range schema
-   * includes it. (So this is only a key now, not also a field name.)
+   * Reserved Venice key under which the single store-level metadata row is written.
+   * Applies in every mode (simple, complex, range).
    */
   static final String METADATA_RESERVED = "__laser_metadata__";
 
