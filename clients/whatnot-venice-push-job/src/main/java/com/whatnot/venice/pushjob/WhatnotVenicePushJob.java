@@ -144,7 +144,7 @@ public class WhatnotVenicePushJob {
    * Reserved Venice key under which the single store-level metadata row is written.
    * Applies in every mode (simple, complex, range).
    */
-  static final String METADATA_RESERVED = "__laser_metadata__";
+  static final String METADATA_KEY = "__laser_metadata__";
 
   /** Schema version of the metadata JSON blob (bump if metadata changes shape) */
   static final int METADATA_SCHEMA_VERSION = 1;
@@ -161,7 +161,7 @@ public class WhatnotVenicePushJob {
    *   <li><b>Manifest row</b> (key = bare {@code "<source>"}): {@code available_dates} populated,
    *       {@code items} and {@code laser_simple_value} null. Used by the client to enumerate days
    *       that exist for a key when the requested range is too wide to fan out blindly.</li>
-   *   <li><b>Metadata row</b> (key = {@link #METADATA_RESERVED}): {@code laser_simple_value} holds
+   *   <li><b>Metadata row</b> (key = {@link #METADATA_KEY}): {@code laser_simple_value} holds
    *       the store-level push metadata JSON; {@code items} and {@code available_dates} null.</li>
    * </ul>
    * sort_key is long seconds since epoch (UTC). available_dates is a map of "yyyy-MM-dd" date ->
@@ -341,7 +341,7 @@ public class WhatnotVenicePushJob {
                   struct(
                       col("items").alias("items"),
                       col("available_dates").alias("available_dates"),
-                      lit(null).cast("string").alias(METADATA_RESERVED)).alias("value")).alias("row"))
+                      lit(null).cast("string").alias(METADATA_KEY)).alias("value")).alias("row"))
           .select("row.*");
     } else {
       Column jsonValue = buildValueJsonColumn(emitFields, variantCols);
@@ -365,7 +365,7 @@ public class WhatnotVenicePushJob {
     if (metadataJson != null) {
       StructType metaValueSparkSchema = (StructType) SchemaConverters.toSqlType(valueSchema).dataType();
       df = df.unionByName(buildMetadataRow(spark, metaValueSparkSchema, metadataJson));
-      LOGGER.info("Appended metadata row under reserved key '{}'", METADATA_RESERVED);
+      LOGGER.info("Appended metadata row under reserved key '{}'", METADATA_KEY);
     }
 
     // Write Avro files to S3
@@ -540,7 +540,7 @@ public class WhatnotVenicePushJob {
   }
 
   /**
-   * Builds the single metadata row: Venice key {@link #METADATA_RESERVED} in every mode (simple,
+   * Builds the single metadata row: Venice key {@link #METADATA_KEY} in every mode (simple,
    * complex, and range). Value matches {@code valueSparkSchema}, with the metadata JSON placed in
    * the {@link #SIMPLE_VALUE_FIELD} field and all other value fields null. Reuses from_json so the
    * value struct matches the data rows exactly for unionByName.
@@ -554,7 +554,7 @@ public class WhatnotVenicePushJob {
     }
     return spark.range(1)
         .select(
-            struct(lit(METADATA_RESERVED).alias("key"), from_json(lit(valueJson), valueSparkSchema).alias("value"))
+            struct(lit(METADATA_KEY).alias("key"), from_json(lit(valueJson), valueSparkSchema).alias("value"))
                 .alias("row"))
         .select("row.*");
   }
