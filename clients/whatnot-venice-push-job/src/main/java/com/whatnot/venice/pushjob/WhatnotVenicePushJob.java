@@ -21,7 +21,6 @@ import com.amazonaws.services.secretsmanager.model.ListSecretsResult;
 import com.amazonaws.services.secretsmanager.model.SecretListEntry;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.linkedin.avroutil1.compatibility.AvroCompatibilityHelper;
 import com.linkedin.venice.compression.CompressionStrategy;
 import com.linkedin.venice.controllerapi.ControllerClient;
@@ -36,6 +35,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -488,11 +488,19 @@ public class WhatnotVenicePushJob {
    * as a UTC ISO-8601 string independent of session timezone to be safe (even though it should be set to UTC already); 
    */
   private static String fetchTableMetadataJson(SparkSession spark, Map<String, String> sfOptions, JobArgs jobArgs) {
-    String query = "SELECT table_catalog, table_schema, table_name,"
-        + " to_varchar(convert_timezone('UTC', last_altered), 'YYYY-MM-DD\"T\"HH24:MI:SS.FF3\"Z\"'),"
-        + " row_count, bytes FROM " + jobArgs.sfDatabase + ".INFORMATION_SCHEMA.TABLES"
-        + " WHERE UPPER(TABLE_SCHEMA) = '" + jobArgs.sfSchema.toUpperCase() + "' AND UPPER(TABLE_NAME) = '"
-        + jobArgs.sfTable.toUpperCase() + "'";
+    final String colDatabase = "DATABASE";
+    final String colSchema = "SCHEMA";
+    final String colTableName = "TABLE_NAME";
+    final String colLastUpdated = "DBT_TABLE_LAST_UPDATED_AT";
+    final String colRowCount = "ROW_COUNT_SNOWFLAKE";
+    final String colNumBytes = "NUM_BYTES_SNOWFLAKE";
+
+    String query = "SELECT table_catalog AS " + colDatabase + "," + "\n       table_schema AS " + colSchema + ","
+        + "\n       table_name AS " + colTableName + ","
+        + "\n       to_varchar(convert_timezone('UTC', last_altered), 'YYYY-MM-DD\"T\"HH24:MI:SS.FF3\"Z\"') AS "
+        + colLastUpdated + "," + "\n       row_count AS " + colRowCount + "," + "\n       bytes AS " + colNumBytes
+        + "\nFROM " + jobArgs.sfDatabase + ".INFORMATION_SCHEMA.TABLES" + "\nWHERE UPPER(TABLE_SCHEMA) = '"
+        + jobArgs.sfSchema.toUpperCase() + "'" + "\n  AND UPPER(TABLE_NAME) = '" + jobArgs.sfTable.toUpperCase() + "'";
     LOGGER.info("Querying SF table metadata:\n{}", query);
     try {
       Row[] rows = (Row[]) spark.read()
@@ -510,30 +518,25 @@ public class WhatnotVenicePushJob {
         return null;
       }
       Row r = rows[0];
-      ObjectMapper mapper = new ObjectMapper();
-      ObjectNode node = mapper.createObjectNode();
-      node.put("metadata_schema_version", METADATA_SCHEMA_VERSION);
-      node.put("dbt_table_last_updated_at", r.isNullAt(3) ? null : r.getString(3));
-      node.put("database", r.isNullAt(0) ? null : r.getString(0));
-      node.put("schema", r.isNullAt(1) ? null : r.getString(1));
-      node.put("table_name", r.isNullAt(2) ? null : r.getString(2));
-      if (r.isNullAt(4)) {
-        node.putNull("row_count_snowflake");
-      } else {
-        node.put("row_count_snowflake", ((Number) r.get(4)).longValue());
-      }
-      if (r.isNullAt(5)) {
-        node.putNull("num_bytes_snowflake");
-      } else {
-        node.put("num_bytes_snowflake", ((Number) r.get(5)).longValue());
-      }
-      String json = mapper.writeValueAsString(node);
+      Map<String, Object> meta = new LinkedHashMap<>();
+      meta.put("metadata_schema_version", METADATA_SCHEMA_VERSION);
+      meta.put("dbt_table_last_updated_at", r.getAs(colLastUpdated));
+      meta.put("database", r.getAs(colDatabase));
+      meta.put("schema", r.getAs(colSchema));
+      meta.put("table_name", r.getAs(colTableName));
+      meta.put("row_count_snowflake", toLong(r.getAs(colRowCount)));
+      meta.put("num_bytes_snowflake", toLong(r.getAs(colNumBytes)));
+      String json = new ObjectMapper().writeValueAsString(meta);
       LOGGER.info("Store metadata: {}", json);
       return json;
     } catch (Exception e) {
       LOGGER.warn("Failed to fetch store metadata; skipping metadata row. Cause: {}", e.toString());
       return null;
     }
+  }
+
+  private static Long toLong(Object value) {
+    return value == null ? null : ((Number) value).longValue();
   }
 
   /**
