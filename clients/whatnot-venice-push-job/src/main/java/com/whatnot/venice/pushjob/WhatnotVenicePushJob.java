@@ -341,7 +341,7 @@ public class WhatnotVenicePushJob {
                   struct(
                       col("items").alias("items"),
                       col("available_dates").alias("available_dates"),
-                      lit(null).cast("string").alias(METADATA_KEY)).alias("value")).alias("row"))
+                      lit(null).cast("string").alias(SIMPLE_VALUE_FIELD)).alias("value")).alias("row"))
           .select("row.*");
     } else {
       Column jsonValue = buildValueJsonColumn(emitFields, variantCols);
@@ -495,12 +495,18 @@ public class WhatnotVenicePushJob {
     final String colRowCount = "ROW_COUNT_SNOWFLAKE";
     final String colNumBytes = "NUM_BYTES_SNOWFLAKE";
 
-    String query = "SELECT table_catalog AS " + colDatabase + "," + "\n       table_schema AS " + colSchema + ","
-        + "\n       table_name AS " + colTableName + ","
-        + "\n       to_varchar(convert_timezone('UTC', last_altered), 'YYYY-MM-DD\"T\"HH24:MI:SS.FF3\"Z\"') AS "
-        + colLastUpdated + "," + "\n       row_count AS " + colRowCount + "," + "\n       bytes AS " + colNumBytes
-        + "\nFROM " + jobArgs.sfDatabase + ".INFORMATION_SCHEMA.TABLES" + "\nWHERE UPPER(TABLE_SCHEMA) = '"
-        + jobArgs.sfSchema.toUpperCase() + "'" + "\n  AND UPPER(TABLE_NAME) = '" + jobArgs.sfTable.toUpperCase() + "'";
+    String query = String.join(
+        "\n",
+        "SELECT table_catalog AS " + colDatabase + ",",
+        "       table_schema AS " + colSchema + ",",
+        "       table_name AS " + colTableName + ",",
+        "       to_varchar(convert_timezone('UTC', last_altered), 'YYYY-MM-DD\"T\"HH24:MI:SS.FF3\"Z\"') AS "
+            + colLastUpdated + ",",
+        "       row_count AS " + colRowCount + ",",
+        "       bytes AS " + colNumBytes,
+        "FROM " + jobArgs.sfDatabase + ".INFORMATION_SCHEMA.TABLES",
+        "WHERE UPPER(TABLE_SCHEMA) = '" + jobArgs.sfSchema.toUpperCase() + "'",
+        "  AND UPPER(TABLE_NAME) = '" + jobArgs.sfTable.toUpperCase() + "'");
     LOGGER.info("Querying SF table metadata:\n{}", query);
     try {
       Row[] rows = (Row[]) spark.read()
