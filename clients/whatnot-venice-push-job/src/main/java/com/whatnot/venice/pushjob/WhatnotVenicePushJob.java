@@ -32,8 +32,10 @@ import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.hadoop.VenicePushJob;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -138,18 +140,29 @@ public class WhatnotVenicePushJob {
   /** Reserved field name for the simple (JSON blob) schema mode. */
   static final String SIMPLE_VALUE_FIELD = "laser_simple_value";
 
+  /**
+   * Reserved Venice key under which the single store-level metadata row is written.
+   * Applies in every mode (simple, complex, range).
+   */
+  static final String METADATA_KEY = "__laser_metadata__";
+
+  /** Schema version of the metadata JSON blob (bump if metadata changes shape) */
+  static final int METADATA_SCHEMA_VERSION = 1;
+
   /** Entity type values for --entityType. */
   static final String ENTITY_TYPE_KEY_VALUE = "KEY_VALUE";
   static final String ENTITY_TYPE_KEY_VALUE_RANGE = "KEY_VALUE_RANGE";
 
   /**
-   * Fixed Avro value schema for KEY_VALUE_RANGE entities. Two kinds of rows share this schema:
+   * Fixed Avro value schema for KEY_VALUE_RANGE entities. Three kinds of rows share this schema:
    * <ul>
    *   <li><b>Data row</b> (key = {@code "<source>#<yyyy-MM-dd>"}): {@code items} populated,
-   *       {@code available_dates} null.</li>
+   *       {@code available_dates} and {@code laser_simple_value} null.</li>
    *   <li><b>Manifest row</b> (key = bare {@code "<source>"}): {@code available_dates} populated,
-   *       {@code items} null. Used by the client to enumerate days that exist for a key when the
-   *       requested range is too wide to fan out blindly.</li>
+   *       {@code items} and {@code laser_simple_value} null. Used by the client to enumerate days
+   *       that exist for a key when the requested range is too wide to fan out blindly.</li>
+   *   <li><b>Metadata row</b> (key = {@link #METADATA_KEY}): {@code laser_simple_value} holds
+   *       the store-level push metadata JSON; {@code items} and {@code available_dates} null.</li>
    * </ul>
    * sort_key is long seconds since epoch (UTC). available_dates is a map of "yyyy-MM-dd" date ->
    * item_count: the key set tells the client which "<key>#<date>" data rows exist, and the value is
@@ -163,7 +176,8 @@ public class WhatnotVenicePushJob {
           + "\"name\":\"RangeItem\",\"fields\":["
           + "{\"name\":\"sort_key\",\"type\":\"long\"},{\"name\":\"fields\",\"type\":\"string\"}]}}],\"default\":null},"
           + "{\"name\":\"available_dates\",\"type\":[\"null\",{\"type\":\"map\",\"values\":\"int\"}],"
-          + "\"default\":null}]}";
+          + "\"default\":null}," + "{\"name\":\"" + SIMPLE_VALUE_FIELD
+          + "\",\"type\":[\"null\",\"string\"],\"default\":null}]}";
 
   /** Timestamp rendering for JSON value fields. Shared by the simple-schema and range paths so
    * timestamps look identical across store types. Paired with spark.sql.session.timeZone=UTC. */
@@ -230,6 +244,18 @@ public class WhatnotVenicePushJob {
       LOGGER.info("No --valueSchema provided, using default simple schema");
     }
 
+    Schema valueSchema = new Schema.Parser().parse(valueSchemaStr);
+    boolean simpleMode = isSimpleSchema(valueSchema);
+
+    // Complex stores carry the metadata blob in their guaranteed nullable laser_simple_value field,
+    // so we never modify (or re-register) the user's value schema. Fail loudly if it's somehow
+    // absent rather than silently dropping the metadata (from_json would ignore an unknown field).
+    if (jobArgs.writeMetadata && !rangeMode && !simpleMode && valueSchema.getField(SIMPLE_VALUE_FIELD) == null) {
+      throw new VeniceException(
+          "Complex value schema must contain a nullable '" + SIMPLE_VALUE_FIELD
+              + "' field to carry store metadata; add it or disable --writeMetadata");
+    }
+
     ensureStoreExists(jobArgs, valueSchemaStr);
 
     // Fetch key schema from Venice controller
@@ -237,12 +263,9 @@ public class WhatnotVenicePushJob {
     SchemaInfo schemaInfo = fetchKeySchema(jobArgs);
     LOGGER.info("Key schema:   {}", schemaInfo.keySchemaStr);
     LOGGER.info("Value schema: {}", valueSchemaStr);
-
-    Schema valueSchema = new Schema.Parser().parse(valueSchemaStr);
-    boolean simpleMode = isSimpleSchema(valueSchema);
     LOGGER.info(
         "Value schema mode: {} (simpleMode={})",
-        simpleMode ? "SIMPLE (laser_simple_value)" : "COMPLEX (typed fields)",
+        rangeMode ? "RANGE" : simpleMode ? "SIMPLE (laser_simple_value)" : "COMPLEX (typed fields)",
         simpleMode);
 
     // Exactly the fields the user listed — emitted verbatim into the value (range `fields` / simple value).
@@ -299,6 +322,11 @@ public class WhatnotVenicePushJob {
     // splice them in as-is rather than quote-escape them. Detect them once for both code paths.
     Set<String> variantCols = detectVariantColumns(spark, sfOptions, jobArgs, fetchFields);
 
+    // Store-level push metadata from Snowflake INFORMATION_SCHEMA, written as a single reserved-key
+    // row appended below. Null only when --writeMetadata is disabled; otherwise the lookup must
+    // succeed (fetchTableMetadataJson throws, failing the push, rather than silently omitting it).
+    String metadataJson = jobArgs.writeMetadata ? fetchTableMetadataJson(spark, sfOptions, jobArgs) : null;
+
     Dataset<Row> df;
     if (rangeMode) {
       // Range entities: emit data rows (one per (key, day)) AND manifest rows (one per source key
@@ -311,8 +339,10 @@ public class WhatnotVenicePushJob {
           .select(
               struct(
                   col("KEY").alias("key"),
-                  struct(col("items").alias("items"), col("available_dates").alias("available_dates")).alias("value"))
-                      .alias("row"))
+                  struct(
+                      col("items").alias("items"),
+                      col("available_dates").alias("available_dates"),
+                      lit(null).cast("string").alias(SIMPLE_VALUE_FIELD)).alias("value")).alias("row"))
           .select("row.*");
     } else {
       Column jsonValue = buildValueJsonColumn(emitFields, variantCols);
@@ -329,6 +359,14 @@ public class WhatnotVenicePushJob {
             .select(struct(col("KEY").alias("key"), from_json(jsonValue, valueSparkSchema).alias("value")).alias("row"))
             .select("row.*");
       }
+    }
+
+    // Append the store-level metadata row under the single reserved key. If a source row collides
+    // with this, it will be detected by duplicate-key detection.
+    if (metadataJson != null) {
+      StructType metaValueSparkSchema = (StructType) SchemaConverters.toSqlType(valueSchema).dataType();
+      df = df.unionByName(buildMetadataRow(spark, metaValueSparkSchema, metadataJson));
+      LOGGER.info("Appended metadata row under reserved key '{}'", METADATA_KEY);
     }
 
     // Write Avro files to S3
@@ -442,6 +480,93 @@ public class WhatnotVenicePushJob {
     }
 
     return concat(lit("{"), concat_ws(",", jsonParts.toArray(new Column[0])), lit("}"));
+  }
+
+  /**
+   * Fetches store-level push metadata for the source table from Snowflake INFORMATION_SCHEMA and
+   * returns it as a compact JSON object string. Throws if no matching row is found or the lookup
+   * fails: when {@code --writeMetadata} is enabled the metadata is part of the push contract, so a
+   * missing or failed lookup fails the push rather than silently omitting it (pass
+   * {@code --writeMetadata=false} to skip metadata entirely). {@code last_altered} is rendered as a
+   * UTC ISO-8601 string independent of session timezone, even though it should already be UTC.
+   */
+  private static String fetchTableMetadataJson(SparkSession spark, Map<String, String> sfOptions, JobArgs jobArgs) {
+    final String colDatabase = "DATABASE";
+    final String colSchema = "SCHEMA";
+    final String colTableName = "TABLE_NAME";
+    final String colLastUpdated = "DBT_TABLE_LAST_UPDATED_AT";
+    final String colRowCount = "ROW_COUNT_SNOWFLAKE";
+    final String colNumBytes = "NUM_BYTES_SNOWFLAKE";
+
+    String query = String.join(
+        "\n",
+        "SELECT table_catalog AS " + colDatabase + ",",
+        "       table_schema AS " + colSchema + ",",
+        "       table_name AS " + colTableName + ",",
+        "       to_varchar(convert_timezone('UTC', last_altered), 'YYYY-MM-DD\"T\"HH24:MI:SS.FF3\"Z\"') AS "
+            + colLastUpdated + ",",
+        "       row_count AS " + colRowCount + ",",
+        "       bytes AS " + colNumBytes,
+        "FROM " + jobArgs.sfDatabase + ".INFORMATION_SCHEMA.TABLES",
+        "WHERE UPPER(TABLE_SCHEMA) = '" + jobArgs.sfSchema.toUpperCase() + "'",
+        "  AND UPPER(TABLE_NAME) = '" + jobArgs.sfTable.toUpperCase() + "'");
+    LOGGER.info("Querying SF table metadata:\n{}", query);
+    try {
+      Row[] rows = (Row[]) spark.read()
+          .format("net.snowflake.spark.snowflake")
+          .options(sfOptions)
+          .option("query", query)
+          .load()
+          .collect();
+      if (rows.length == 0) {
+        throw new VeniceException(
+            "No INFORMATION_SCHEMA.TABLES row for " + jobArgs.sfDatabase + "." + jobArgs.sfSchema + "."
+                + jobArgs.sfTable + "; cannot write store metadata (pass --writeMetadata=false to skip)");
+      }
+      Row r = rows[0];
+      Map<String, Object> meta = new LinkedHashMap<>();
+      meta.put("metadata_schema_version", METADATA_SCHEMA_VERSION);
+      meta.put("dbt_table_last_updated_at", r.getAs(colLastUpdated));
+      meta.put("database", r.getAs(colDatabase));
+      meta.put("schema", r.getAs(colSchema));
+      meta.put("table_name", r.getAs(colTableName));
+      meta.put("row_count_snowflake", toLong(r.getAs(colRowCount)));
+      meta.put("num_bytes_snowflake", toLong(r.getAs(colNumBytes)));
+      String json = new ObjectMapper().writeValueAsString(meta);
+      LOGGER.info("Store metadata: {}", json);
+      return json;
+    } catch (VeniceException e) {
+      throw e;
+    } catch (Exception e) {
+      throw new VeniceException(
+          "Failed to fetch store metadata for " + jobArgs.sfDatabase + "." + jobArgs.sfSchema + "." + jobArgs.sfTable
+              + " (pass --writeMetadata=false to skip)",
+          e);
+    }
+  }
+
+  private static Long toLong(Object value) {
+    return value == null ? null : ((Number) value).longValue();
+  }
+
+  /**
+   * Builds the single metadata row: Venice key {@link #METADATA_KEY} in every mode (simple,
+   * complex, and range). Value matches {@code valueSparkSchema}, with the metadata JSON placed in
+   * the {@link #SIMPLE_VALUE_FIELD} field and all other value fields null. Reuses from_json so the
+   * value struct matches the data rows exactly for unionByName.
+   */
+  private static Dataset<Row> buildMetadataRow(SparkSession spark, StructType valueSparkSchema, String metadataJson) {
+    String valueJson;
+    try {
+      valueJson = new ObjectMapper().writeValueAsString(Collections.singletonMap(SIMPLE_VALUE_FIELD, metadataJson));
+    } catch (Exception e) {
+      throw new VeniceException("Failed to build metadata row value JSON", e);
+    }
+    return spark.range(1)
+        .select(
+            struct(lit(METADATA_KEY).alias("key"), from_json(lit(valueJson), valueSparkSchema).alias("value"))
+                .alias("row"))
+        .select("row.*");
   }
 
   /**
@@ -686,7 +811,8 @@ public class WhatnotVenicePushJob {
         Boolean.parseBoolean(argMap.getOrDefault("--allowDuplicateKey", "false")),
         Boolean.parseBoolean(argMap.getOrDefault("--createStoreIfNotExists", "false")),
         argMap.getOrDefault("--entityType", ENTITY_TYPE_KEY_VALUE),
-        argMap.get("--sortKey"));
+        argMap.get("--sortKey"),
+        Boolean.parseBoolean(argMap.getOrDefault("--writeMetadata", "true")));
   }
 
   private static String getSecret(String secretName) {
@@ -749,7 +875,7 @@ public class WhatnotVenicePushJob {
         + "--sfTable <database>.<schema>.<table> " + "--keyField <field> --valueFields <f1,f2,...> "
         + "[--clusterName <cluster>] [--valueSchema <json>] " + "[--s3BasePath <s3://bucket/>] [--limit <n>] "
         + "[--allowDuplicateKey <true|false>] [--createStoreIfNotExists <true|false>] "
-        + "[--entityType KEY_VALUE|KEY_VALUE_RANGE] [--sortKey <field>]";
+        + "[--entityType KEY_VALUE|KEY_VALUE_RANGE] [--sortKey <field>] [--writeMetadata <true|false>]";
 
     final String controllerUrl;
     final String clusterName;
@@ -766,6 +892,7 @@ public class WhatnotVenicePushJob {
     final boolean createStoreIfNotExists;
     final String entityType; // KEY_VALUE (default) or KEY_VALUE_RANGE
     final String sortKeyField; // required when entityType=KEY_VALUE_RANGE
+    final boolean writeMetadata; // write the store-level metadata row (default true)
 
     JobArgs(
         String controllerUrl,
@@ -782,7 +909,8 @@ public class WhatnotVenicePushJob {
         boolean allowDuplicateKey,
         boolean createStoreIfNotExists,
         String entityType,
-        String sortKeyField) {
+        String sortKeyField,
+        boolean writeMetadata) {
       if (controllerUrl == null || storeName == null || sfTable == null || keyField == null || valueFields == null
           || s3BasePath == null) {
         throw new IllegalArgumentException("Missing required arguments. " + USAGE);
@@ -819,6 +947,7 @@ public class WhatnotVenicePushJob {
       this.createStoreIfNotExists = createStoreIfNotExists;
       this.entityType = entityType;
       this.sortKeyField = sortKeyField;
+      this.writeMetadata = writeMetadata;
     }
   }
 
