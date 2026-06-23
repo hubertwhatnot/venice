@@ -30,6 +30,7 @@ import com.linkedin.venice.controllerapi.StoreResponse;
 import com.linkedin.venice.controllerapi.UpdateStoreQueryParams;
 import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.hadoop.VenicePushJob;
+import com.linkedin.venice.meta.HybridStoreConfigImpl;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -136,12 +137,14 @@ public class WhatnotVenicePushJob {
    * push rewrites the singleton's entire value, so a bootstrap only needs to replay the most recent
    * record; the rewind is set generously (a month) so a stretch of late or failed daily rebuilds
    * still leaves the latest value inside the replay window rather than falling back to a stale base
-   * version. The lag threshold is the standard default -- large enough to absorb the steady RT
+   * version. The lag threshold is Venice's standard default -- large enough to absorb the steady RT
    * heartbeat/control-message churn so the version reliably reports caught-up, while real data writes
-   * (roughly daily) keep it effectively current.
+   * (roughly daily) keep it effectively current. It is set explicitly because making a store hybrid
+   * requires the controller to be given a rewind time and a lag threshold.
    */
   private static final long ONE_KEY_HYBRID_REWIND_SECONDS = TimeUnit.DAYS.toSeconds(30);
-  private static final long ONE_KEY_HYBRID_OFFSET_LAG_THRESHOLD = 1000L;
+  private static final long ONE_KEY_HYBRID_OFFSET_LAG_THRESHOLD =
+      HybridStoreConfigImpl.DEFAULT_HYBRID_OFFSET_LAG_THRESHOLD;
 
   /** Store version when no version has ever been pushed (Venice versions are 1-based). */
   private static final int NO_CURRENT_VERSION = 0;
