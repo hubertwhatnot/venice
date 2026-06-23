@@ -131,6 +131,21 @@ public class WhatnotVenicePushJob {
 
   private static final int DEFAULT_PARTITION_COUNT = 3;
 
+  /**
+   * Hybrid config for ONE_KEY stores, which are written incrementally to the real-time topic. Each
+   * push rewrites the singleton's entire value, so a bootstrap only needs to replay the most recent
+   * record; the rewind is set generously (a month) so a stretch of late or failed daily rebuilds
+   * still leaves the latest value inside the replay window rather than falling back to a stale base
+   * version. The lag threshold is the standard default -- large enough to absorb the steady RT
+   * heartbeat/control-message churn so the version reliably reports caught-up, while real data writes
+   * (roughly daily) keep it effectively current.
+   */
+  private static final long ONE_KEY_HYBRID_REWIND_SECONDS = TimeUnit.DAYS.toSeconds(30);
+  private static final long ONE_KEY_HYBRID_OFFSET_LAG_THRESHOLD = 1000L;
+
+  /** Store version when no version has ever been pushed (Venice versions are 1-based). */
+  private static final int NO_CURRENT_VERSION = 0;
+
   /** Retry the VPJ run() if the controller kills the push (typically deploy-induced). */
   private static final int VPJ_MAX_ATTEMPTS = 3;
   private static final long VPJ_RETRY_INITIAL_BACKOFF_MS = TimeUnit.MINUTES.toMillis(2);
@@ -152,6 +167,7 @@ public class WhatnotVenicePushJob {
   /** Entity type values for --entityType. */
   static final String ENTITY_TYPE_KEY_VALUE = "KEY_VALUE";
   static final String ENTITY_TYPE_KEY_VALUE_RANGE = "KEY_VALUE_RANGE";
+  static final String ENTITY_TYPE_ONE_KEY = "ONE_KEY";
 
   /**
    * Fixed Avro value schema for KEY_VALUE_RANGE entities. Three kinds of rows share this schema:
@@ -226,7 +242,8 @@ public class WhatnotVenicePushJob {
     String pemKey = formatPrivateKey(snowflakePrivateKey);
 
     boolean rangeMode = ENTITY_TYPE_KEY_VALUE_RANGE.equals(jobArgs.entityType);
-    LOGGER.info("Entity type: {} (rangeMode={})", jobArgs.entityType, rangeMode);
+    boolean oneKeyMode = ENTITY_TYPE_ONE_KEY.equals(jobArgs.entityType);
+    LOGGER.info("Entity type: {} (rangeMode={}, oneKeyMode={})", jobArgs.entityType, rangeMode, oneKeyMode);
 
     // Resolve value schema:
     // - KEY_VALUE_RANGE → fixed RangeEntityValue schema (per-entity fields live in JSON "fields")
@@ -256,7 +273,17 @@ public class WhatnotVenicePushJob {
               + "' field to carry store metadata; add it or disable --writeMetadata");
     }
 
-    ensureStoreExists(jobArgs, valueSchemaStr);
+    int currentVersion = ensureStoreExists(jobArgs, valueSchemaStr, oneKeyMode);
+
+    // ONE_KEY pushes go incrementally to the real-time topic to avoid version-topic churn for a
+    // single key, but incremental push needs a base version: the first push (no current version)
+    // runs as a normal batch push to create it, and every push after that is incremental.
+    boolean incrementalPush = oneKeyMode && currentVersion > NO_CURRENT_VERSION;
+    LOGGER.info(
+        "Push mode: {} (oneKeyMode={}, currentVersion={})",
+        incrementalPush ? "INCREMENTAL" : "BATCH",
+        oneKeyMode,
+        currentVersion);
 
     // Fetch key schema from Venice controller
     LOGGER.info("Fetching key schema from Venice controller...");
@@ -300,7 +327,8 @@ public class WhatnotVenicePushJob {
         jobArgs.sfTable,
         jobArgs.keyField,
         fetchFields,
-        jobArgs.limit);
+        jobArgs.limit,
+        oneKeyMode);
     LOGGER.info("Snowflake query:\n{}", selectQuery);
 
     Map<String, String> sfOptions = new HashMap<>();
@@ -379,7 +407,7 @@ public class WhatnotVenicePushJob {
 
     // Push Avro files to Venice via Kafka, retrying transient controller kills
     // (e.g., during a chart rollout that briefly trips OfflinePushMonitor).
-    Properties vpjProps = buildVpjProperties(jobArgs, kafkaCreds, avroOutputPath);
+    Properties vpjProps = buildVpjProperties(jobArgs, kafkaCreds, avroOutputPath, incrementalPush);
     long backoffMs = VPJ_RETRY_INITIAL_BACKOFF_MS;
     for (int attempt = 1; attempt <= VPJ_MAX_ATTEMPTS; attempt++) {
       LOGGER.info("VPJ attempt {}/{} for store: {}", attempt, VPJ_MAX_ATTEMPTS, jobArgs.storeName);
@@ -655,9 +683,15 @@ public class WhatnotVenicePushJob {
       String sfTable,
       String keyField,
       List<String> valueFields,
-      int limit) {
+      int limit,
+      boolean oneKeyMode) {
     StringBuilder sb = new StringBuilder();
-    sb.append("SELECT ").append(keyField).append("::varchar AS KEY");
+    // ONE_KEY entities are singletons whose key is a fixed literal (the entity name), not a column.
+    if (oneKeyMode) {
+      sb.append("SELECT '").append(keyField).append("' AS KEY");
+    } else {
+      sb.append("SELECT ").append(keyField).append("::varchar AS KEY");
+    }
     for (String field: valueFields) {
       sb.append(", ").append(field);
     }
@@ -674,22 +708,29 @@ public class WhatnotVenicePushJob {
    * for compression strategy and batch-get limit. Otherwise lets the subsequent key-schema fetch
    * surface the error.
    */
-  private static void ensureStoreExists(JobArgs jobArgs, String valueSchemaStr) {
+  private static int ensureStoreExists(JobArgs jobArgs, String valueSchemaStr, boolean oneKeyMode) {
     try (ControllerClient client = new ControllerClient(jobArgs.clusterName, jobArgs.controllerUrl)) {
       StoreResponse storeResp = client.getStore(jobArgs.storeName);
       if (!storeResp.isError()) {
         LOGGER.info("Store '{}' exists; proceeding with push", jobArgs.storeName);
-        return;
+        return storeResp.getStore().getCurrentVersion();
       }
       if (!jobArgs.createStoreIfNotExists) {
         LOGGER.info("Store '{}' not found (controller said: {})", jobArgs.storeName, storeResp.getError());
-        return;
+        return NO_CURRENT_VERSION;
       }
       UpdateStoreQueryParams params = new UpdateStoreQueryParams().setCompressionStrategy(DEFAULT_COMPRESSION_STRATEGY)
           .setBatchGetLimit(DEFAULT_BATCH_GET_LIMIT)
           .setStorageQuotaInByte(DEFAULT_STORAGE_QUOTA_BYTES)
           .setReadQuotaInCU(DEFAULT_READ_QUOTA_CU)
           .setPartitionCount(DEFAULT_PARTITION_COUNT);
+      // ONE_KEY stores are written incrementally to avoid version-topic churn for a single key, which
+      // requires a hybrid store (real-time topic) with incremental push enabled.
+      if (oneKeyMode) {
+        params.setHybridRewindSeconds(ONE_KEY_HYBRID_REWIND_SECONDS)
+            .setHybridOffsetLagThreshold(ONE_KEY_HYBRID_OFFSET_LAG_THRESHOLD)
+            .setIncrementalPushEnabled(true);
+      }
       LOGGER.info(
           "Store '{}' not found; creating with owner='{}', keySchema={}, valueSchema={}, compression={}, batchGetLimit={}, storageQuota={}, readQuota={}, partitionCount={}",
           jobArgs.storeName,
@@ -707,6 +748,7 @@ public class WhatnotVenicePushJob {
         throw new RuntimeException("Failed to create store '" + jobArgs.storeName + "': " + createResp.getError());
       }
       LOGGER.info("Store '{}' created", jobArgs.storeName);
+      return NO_CURRENT_VERSION;
     }
   }
 
@@ -741,7 +783,11 @@ public class WhatnotVenicePushJob {
     return combined;
   }
 
-  private static Properties buildVpjProperties(JobArgs jobArgs, KafkaCredentials kafkaCreds, String avroPath) {
+  private static Properties buildVpjProperties(
+      JobArgs jobArgs,
+      KafkaCredentials kafkaCreds,
+      String avroPath,
+      boolean incrementalPush) {
     Properties props = new Properties();
 
     // Venice controller
@@ -772,6 +818,9 @@ public class WhatnotVenicePushJob {
     props.put("poll.job.status.interval.ms", "1000");
     if (jobArgs.allowDuplicateKey) {
       props.put("allow.duplicate.key", "true");
+    }
+    if (incrementalPush) {
+      props.put("incremental.push", "true");
     }
 
     return props;
@@ -875,7 +924,7 @@ public class WhatnotVenicePushJob {
         + "--sfTable <database>.<schema>.<table> " + "--keyField <field> --valueFields <f1,f2,...> "
         + "[--clusterName <cluster>] [--valueSchema <json>] " + "[--s3BasePath <s3://bucket/>] [--limit <n>] "
         + "[--allowDuplicateKey <true|false>] [--createStoreIfNotExists <true|false>] "
-        + "[--entityType KEY_VALUE|KEY_VALUE_RANGE] [--sortKey <field>] [--writeMetadata <true|false>]";
+        + "[--entityType KEY_VALUE|KEY_VALUE_RANGE|ONE_KEY] [--sortKey <field>] [--writeMetadata <true|false>]";
 
     final String controllerUrl;
     final String clusterName;
@@ -890,7 +939,7 @@ public class WhatnotVenicePushJob {
     final int limit; // -1 = no limit
     final boolean allowDuplicateKey;
     final boolean createStoreIfNotExists;
-    final String entityType; // KEY_VALUE (default) or KEY_VALUE_RANGE
+    final String entityType; // KEY_VALUE (default), KEY_VALUE_RANGE, or ONE_KEY
     final String sortKeyField; // required when entityType=KEY_VALUE_RANGE
     final boolean writeMetadata; // write the store-level metadata row (default true)
 
@@ -915,10 +964,11 @@ public class WhatnotVenicePushJob {
           || s3BasePath == null) {
         throw new IllegalArgumentException("Missing required arguments. " + USAGE);
       }
-      if (!ENTITY_TYPE_KEY_VALUE.equals(entityType) && !ENTITY_TYPE_KEY_VALUE_RANGE.equals(entityType)) {
+      if (!ENTITY_TYPE_KEY_VALUE.equals(entityType) && !ENTITY_TYPE_KEY_VALUE_RANGE.equals(entityType)
+          && !ENTITY_TYPE_ONE_KEY.equals(entityType)) {
         throw new IllegalArgumentException(
-            "--entityType must be " + ENTITY_TYPE_KEY_VALUE + " or " + ENTITY_TYPE_KEY_VALUE_RANGE + ", got: "
-                + entityType);
+            "--entityType must be " + ENTITY_TYPE_KEY_VALUE + ", " + ENTITY_TYPE_KEY_VALUE_RANGE + ", or "
+                + ENTITY_TYPE_ONE_KEY + ", got: " + entityType);
       }
       if (ENTITY_TYPE_KEY_VALUE_RANGE.equals(entityType)) {
         if (sortKeyField == null) {
@@ -931,6 +981,9 @@ public class WhatnotVenicePushJob {
           throw new IllegalArgumentException(
               "--valueSchema is not allowed for --entityType=KEY_VALUE_RANGE (schema is fixed)");
         }
+      }
+      if (ENTITY_TYPE_ONE_KEY.equals(entityType) && sortKeyField != null) {
+        throw new IllegalArgumentException("--sortKey is not supported for --entityType=ONE_KEY (singleton key)");
       }
       this.controllerUrl = controllerUrl;
       this.clusterName = clusterName;
