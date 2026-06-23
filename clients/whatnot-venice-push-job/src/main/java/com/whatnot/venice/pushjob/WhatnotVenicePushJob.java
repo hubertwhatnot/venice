@@ -322,8 +322,9 @@ public class WhatnotVenicePushJob {
     // splice them in as-is rather than quote-escape them. Detect them once for both code paths.
     Set<String> variantCols = detectVariantColumns(spark, sfOptions, jobArgs, fetchFields);
 
-    // Store-level push metadata from Snowflake INFORMATION_SCHEMA (best-effort: null if disabled or
-    // the lookup fails). Written as a single reserved-key row appended below.
+    // Store-level push metadata from Snowflake INFORMATION_SCHEMA, written as a single reserved-key
+    // row appended below. Null only when --writeMetadata is disabled; otherwise the lookup must
+    // succeed (fetchTableMetadataJson throws, failing the push, rather than silently omitting it).
     String metadataJson = jobArgs.writeMetadata ? fetchTableMetadataJson(spark, sfOptions, jobArgs) : null;
 
     Dataset<Row> df;
