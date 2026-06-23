@@ -483,9 +483,11 @@ public class WhatnotVenicePushJob {
 
   /**
    * Fetches store-level push metadata for the source table from Snowflake INFORMATION_SCHEMA and
-   * returns it as a compact JSON object string, or {@code null} if no row matches or the lookup
-   * fails (metadata is best-effort and must never fail the push). {@code last_altered} is rendered
-   * as a UTC ISO-8601 string independent of session timezone to be safe (even though it should be set to UTC already); 
+   * returns it as a compact JSON object string. Throws if no matching row is found or the lookup
+   * fails: when {@code --writeMetadata} is enabled the metadata is part of the push contract, so a
+   * missing or failed lookup fails the push rather than silently omitting it (pass
+   * {@code --writeMetadata=false} to skip metadata entirely). {@code last_altered} is rendered as a
+   * UTC ISO-8601 string independent of session timezone, even though it should already be UTC.
    */
   private static String fetchTableMetadataJson(SparkSession spark, Map<String, String> sfOptions, JobArgs jobArgs) {
     final String colDatabase = "DATABASE";
@@ -516,12 +518,9 @@ public class WhatnotVenicePushJob {
           .load()
           .collect();
       if (rows.length == 0) {
-        LOGGER.warn(
-            "No INFORMATION_SCHEMA.TABLES row for {}.{}.{}; skipping metadata row",
-            jobArgs.sfDatabase,
-            jobArgs.sfSchema,
-            jobArgs.sfTable);
-        return null;
+        throw new VeniceException(
+            "No INFORMATION_SCHEMA.TABLES row for " + jobArgs.sfDatabase + "." + jobArgs.sfSchema + "."
+                + jobArgs.sfTable + "; cannot write store metadata (pass --writeMetadata=false to skip)");
       }
       Row r = rows[0];
       Map<String, Object> meta = new LinkedHashMap<>();
@@ -535,9 +534,13 @@ public class WhatnotVenicePushJob {
       String json = new ObjectMapper().writeValueAsString(meta);
       LOGGER.info("Store metadata: {}", json);
       return json;
+    } catch (VeniceException e) {
+      throw e;
     } catch (Exception e) {
-      LOGGER.warn("Failed to fetch store metadata; skipping metadata row. Cause: {}", e.toString());
-      return null;
+      throw new VeniceException(
+          "Failed to fetch store metadata for " + jobArgs.sfDatabase + "." + jobArgs.sfSchema + "." + jobArgs.sfTable
+              + " (pass --writeMetadata=false to skip)",
+          e);
     }
   }
 
