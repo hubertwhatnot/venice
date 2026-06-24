@@ -134,30 +134,28 @@ public class WhatnotVenicePushJob {
 
   private static final int DEFAULT_PARTITION_COUNT = 3;
 
-  /**
-   * Hybrid-store settings for ONE_KEY stores: ONE_KEY_HYBRID_REWIND_SECONDS and ONE_KEY_HYBRID_OFFSET_LAG_THRESHOLD
-   *
-   * ONE_KEY values are written via incremental writes (after the initial push setting up the store).
-   * The controller requires both a rewind time and a lag threshold to make a store hybrid, 
-   * so both are set explicitly. They control how a server replica replays the RT topic to
-   * catch up before it serves (the replays would happen in cases like new version creation, 
-   * server restart, or partition reassignment).
+  /*
+   * Required hybrid-store settings for ONE_KEY stores: ONE_KEY_HYBRID_REWIND_SECONDS and ONE_KEY_HYBRID_OFFSET_LAG_THRESHOLD
+   * ONE_KEY values are written via incremental writes only (after the initial push setting up the store).
    */
 
   /**
-   * How far back in the RT topic a catching-up replica replays. Generous because:
-   * a. we want to make sure we capture the singleton value even if the VPJs failed for a few days (for whatever reason)
-   * b. since the ONE_KEY stores only handle singletons, 30 days worth of values is a trivial amount of data, so 
-   *    there isn't a storage concern with keeping that much data.
+   * ONE_KEY_HYBRID_REWIND_SECONDS: How far back in the RT topic a catching-up replica replays. 
+   * Generous because:
+   * a. We want to make sure we capture the singleton value.
+   *    ONE_KEY entities have only one version and write updates incrementally (which writes to RT topic). 
+   *    So, a new replica would be hydrated via the version 1 topic + RT topic rather than from another replica 
+   *    (although this could be turned on via blob transfer). Given this, we want to make sure that the RT topic is rewound
+   *    far back enough to hydrate the new replica. For example, if we set this to 1 hour and the ONE_KEY entity is refreshed daily,
+   *    a new replica spinning up wouldn't capture the latest value from the RT topic.
+   * b. Since the ONE_KEY stores only handle singletons, we are not worried about storage, so might as well be safe.
    */
-  private static final long ONE_KEY_HYBRID_REWIND_SECONDS = TimeUnit.DAYS.toSeconds(30);
+  private static final long ONE_KEY_HYBRID_REWIND_SECONDS = TimeUnit.DAYS.toSeconds(7);
 
   /**
    * How many messages a replica may trail the end of the RT topic to be classified as "caught up" (and
-   * start serving). We keep Venice's standard default rather than tuning it down: a hybrid store's RT
-   * topic carries periodic ingestion heartbeats plus per-segment control messages, so this message count is not purely real data.
-   * Real writes are infrequent for ONE_KEY entities (at most every 15 min at the moment), 
-   * so the default represents a trivial amount of data and never meaningfully delays serving.
+   * start serving). We keep Venice's standard default here (1000) because even with 7 days of data, a ONE_KEY
+   * entity should very quickly catch up.
    */
   private static final long ONE_KEY_HYBRID_OFFSET_LAG_THRESHOLD =
       HybridStoreConfigImpl.DEFAULT_HYBRID_OFFSET_LAG_THRESHOLD;
