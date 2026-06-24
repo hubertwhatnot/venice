@@ -135,16 +135,30 @@ public class WhatnotVenicePushJob {
   private static final int DEFAULT_PARTITION_COUNT = 3;
 
   /**
-   * Hybrid config for ONE_KEY stores, which are written incrementally to the real-time topic. Each
-   * push rewrites the singleton's entire value, so a bootstrap only needs to replay the most recent
-   * record; the rewind is set generously (a month) so a stretch of late or failed daily rebuilds
-   * still leaves the latest value inside the replay window rather than falling back to a stale base
-   * version. The lag threshold is Venice's standard default -- large enough to absorb the steady RT
-   * heartbeat/control-message churn so the version reliably reports caught-up, while real data writes
-   * (roughly daily) keep it effectively current. It is set explicitly because making a store hybrid
-   * requires the controller to be given a rewind time and a lag threshold.
+   * Hybrid-store settings for ONE_KEY stores: ONE_KEY_HYBRID_REWIND_SECONDS and ONE_KEY_HYBRID_OFFSET_LAG_THRESHOLD
+   *
+   * ONE_KEY values are written via incremental writes (after the initial push setting up the store).
+   * The controller requires both a rewind time and a lag threshold to make a store hybrid, 
+   * so both are set explicitly. They control how a server replica replays the RT topic to
+   * catch up before it serves (the replays would happen in cases like new version creation, 
+   * server restart, or partition reassignment).
+   */
+
+  /**
+   * How far back in the RT topic a catching-up replica replays. Generous because:
+   * a. we want to make sure we capture the singleton value even if the VPJs failed for a few days (for whatever reason)
+   * b. since the ONE_KEY stores only handle singletons, 30 days worth of values is a trivial amount of data, so 
+   *    there isn't a storage concern with keeping that much data.
    */
   private static final long ONE_KEY_HYBRID_REWIND_SECONDS = TimeUnit.DAYS.toSeconds(30);
+
+  /**
+   * How many messages a replica may trail the end of the RT topic to be classified as "caught up" (and
+   * start serving). We keep Venice's standard default rather than tuning it down: a hybrid store's RT
+   * topic carries periodic ingestion heartbeats plus per-segment control messages, so this message count is not purely real data.
+   * Real writes are infrequent for ONE_KEY entities (at most every 15 min at the moment), 
+   * so the default represents a trivial amount of data and never meaningfully delays serving.
+   */
   private static final long ONE_KEY_HYBRID_OFFSET_LAG_THRESHOLD =
       HybridStoreConfigImpl.DEFAULT_HYBRID_OFFSET_LAG_THRESHOLD;
 
