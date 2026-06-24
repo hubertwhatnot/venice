@@ -76,7 +76,7 @@ import org.apache.spark.sql.types.StructType;
  *   <li>Run standard {@link VenicePushJob} pointing at the S3 Avro directory</li>
  * </ol>
  *
- * <p>Required args: --controllerUrl, --storeName, --sfTable, --keyField, --valueFields
+ * <p>Required args: --controllerUrl, --storeName, --sfTable, --keyField, --valueFields, --entityType
  * <br>Optional args: --clusterName (default: venice-cluster0), --valueSchema (default: simple schema),
  * --limit (default: no limit)
  *
@@ -88,7 +88,8 @@ import org.apache.spark.sql.types.StructType;
  *     --storeName my-store \
  *     --sfTable DBT.PRODUCTS.my_snowflake_table \
  *     --keyField key \
- *     --valueFields col1,col2,col3
+ *     --valueFields col1,col2,col3 \
+ *     --entityType KEY_VALUE
  * </pre>
  *
  * <p>Example (complex schema):
@@ -100,6 +101,7 @@ import org.apache.spark.sql.types.StructType;
  *     --sfTable DBT.PRODUCTS.my_snowflake_table \
  *     --keyField key \
  *     --valueFields col1,col2,col3 \
+ *     --entityType KEY_VALUE \
  *     --valueSchema '{"type":"record","name":"MyStore","namespace":"com.whatnot.venice","fields":[...]}'
  * </pre>
  */
@@ -167,10 +169,23 @@ public class WhatnotVenicePushJob {
   /** Schema version of the metadata JSON blob (bump if metadata changes shape) */
   static final int METADATA_SCHEMA_VERSION = 1;
 
-  /** Entity type values for --entityType. */
-  static final String ENTITY_TYPE_KEY_VALUE = "KEY_VALUE";
-  static final String ENTITY_TYPE_KEY_VALUE_RANGE = "KEY_VALUE_RANGE";
-  static final String ENTITY_TYPE_ONE_KEY = "ONE_KEY";
+  /** Entity type for --entityType. The arg string maps directly to the enum name. */
+  enum EntityType {
+    KEY_VALUE, KEY_VALUE_RANGE, ONE_KEY;
+
+    /** Resolve the required --entityType arg. */
+    static EntityType fromArg(String value) {
+      if (value == null) {
+        throw new IllegalArgumentException("--entityType is required (one of " + Arrays.toString(values()) + ")");
+      }
+      try {
+        return valueOf(value);
+      } catch (IllegalArgumentException e) {
+        throw new IllegalArgumentException(
+            "--entityType must be one of " + Arrays.toString(values()) + ", got: " + value);
+      }
+    }
+  }
 
   /**
    * Fixed Avro value schema for KEY_VALUE_RANGE entities. Three kinds of rows share this schema:
@@ -244,8 +259,8 @@ public class WhatnotVenicePushJob {
     String snowflakePrivateKey = getSecret(SNOWFLAKE_SECRET_NAME);
     String pemKey = formatPrivateKey(snowflakePrivateKey);
 
-    boolean rangeMode = ENTITY_TYPE_KEY_VALUE_RANGE.equals(jobArgs.entityType);
-    boolean oneKeyMode = ENTITY_TYPE_ONE_KEY.equals(jobArgs.entityType);
+    boolean rangeMode = jobArgs.entityType == EntityType.KEY_VALUE_RANGE;
+    boolean oneKeyMode = jobArgs.entityType == EntityType.ONE_KEY;
     LOGGER.info("Entity type: {} (rangeMode={}, oneKeyMode={})", jobArgs.entityType, rangeMode, oneKeyMode);
 
     // Resolve value schema:
@@ -862,7 +877,7 @@ public class WhatnotVenicePushJob {
         Integer.parseInt(argMap.getOrDefault("--limit", "-1")),
         Boolean.parseBoolean(argMap.getOrDefault("--allowDuplicateKey", "false")),
         Boolean.parseBoolean(argMap.getOrDefault("--createStoreIfNotExists", "false")),
-        argMap.getOrDefault("--entityType", ENTITY_TYPE_KEY_VALUE),
+        EntityType.fromArg(argMap.get("--entityType")),
         argMap.get("--sortKey"),
         Boolean.parseBoolean(argMap.getOrDefault("--writeMetadata", "true")));
   }
@@ -927,7 +942,7 @@ public class WhatnotVenicePushJob {
         + "--sfTable <database>.<schema>.<table> " + "--keyField <field> --valueFields <f1,f2,...> "
         + "[--clusterName <cluster>] [--valueSchema <json>] " + "[--s3BasePath <s3://bucket/>] [--limit <n>] "
         + "[--allowDuplicateKey <true|false>] [--createStoreIfNotExists <true|false>] "
-        + "[--entityType KEY_VALUE|KEY_VALUE_RANGE|ONE_KEY] [--sortKey <field>] [--writeMetadata <true|false>]";
+        + "--entityType KEY_VALUE|KEY_VALUE_RANGE|ONE_KEY [--sortKey <field>] [--writeMetadata <true|false>]";
 
     final String controllerUrl;
     final String clusterName;
@@ -942,7 +957,7 @@ public class WhatnotVenicePushJob {
     final int limit; // -1 = no limit
     final boolean allowDuplicateKey;
     final boolean createStoreIfNotExists;
-    final String entityType; // KEY_VALUE (default), KEY_VALUE_RANGE, or ONE_KEY
+    final EntityType entityType; // KEY_VALUE, KEY_VALUE_RANGE, or ONE_KEY
     final String sortKeyField; // required when entityType=KEY_VALUE_RANGE
     final boolean writeMetadata; // write the store-level metadata row (default true)
 
@@ -960,20 +975,14 @@ public class WhatnotVenicePushJob {
         int limit,
         boolean allowDuplicateKey,
         boolean createStoreIfNotExists,
-        String entityType,
+        EntityType entityType,
         String sortKeyField,
         boolean writeMetadata) {
       if (controllerUrl == null || storeName == null || sfTable == null || keyField == null || valueFields == null
           || s3BasePath == null) {
         throw new IllegalArgumentException("Missing required arguments. " + USAGE);
       }
-      if (!ENTITY_TYPE_KEY_VALUE.equals(entityType) && !ENTITY_TYPE_KEY_VALUE_RANGE.equals(entityType)
-          && !ENTITY_TYPE_ONE_KEY.equals(entityType)) {
-        throw new IllegalArgumentException(
-            "--entityType must be " + ENTITY_TYPE_KEY_VALUE + ", " + ENTITY_TYPE_KEY_VALUE_RANGE + ", or "
-                + ENTITY_TYPE_ONE_KEY + ", got: " + entityType);
-      }
-      if (ENTITY_TYPE_KEY_VALUE_RANGE.equals(entityType)) {
+      if (entityType == EntityType.KEY_VALUE_RANGE) {
         if (sortKeyField == null) {
           throw new IllegalArgumentException("--sortKey is required when --entityType=KEY_VALUE_RANGE");
         }
@@ -985,7 +994,7 @@ public class WhatnotVenicePushJob {
               "--valueSchema is not allowed for --entityType=KEY_VALUE_RANGE (schema is fixed)");
         }
       }
-      if (ENTITY_TYPE_ONE_KEY.equals(entityType) && sortKeyField != null) {
+      if (entityType == EntityType.ONE_KEY && sortKeyField != null) {
         throw new IllegalArgumentException("--sortKey is not supported for --entityType=ONE_KEY (singleton key)");
       }
       this.controllerUrl = controllerUrl;
