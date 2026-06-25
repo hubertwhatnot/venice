@@ -308,10 +308,10 @@ public class WhatnotVenicePushJob {
     // ONE_KEY pushes go incrementally to the real-time topic to avoid version-topic churn for a
     // single key, but incremental push needs a base version: the first push (no current version)
     // runs as a normal batch push to create it, and every push after that is incremental.
-    boolean incrementalPush = oneKeyMode && currentVersion > NO_CURRENT_VERSION;
+    boolean incrementalOneKeyPush = oneKeyMode && currentVersion > NO_CURRENT_VERSION;
     LOGGER.info(
         "Push mode: {} (oneKeyMode={}, currentVersion={})",
-        incrementalPush ? "INCREMENTAL" : "BATCH",
+        incrementalOneKeyPush ? "INCREMENTAL" : "BATCH",
         oneKeyMode,
         currentVersion);
 
@@ -437,7 +437,7 @@ public class WhatnotVenicePushJob {
 
     // Push Avro files to Venice via Kafka, retrying transient controller kills
     // (e.g., during a chart rollout that briefly trips OfflinePushMonitor).
-    Properties vpjProps = buildVpjProperties(jobArgs, kafkaCreds, avroOutputPath, incrementalPush);
+    Properties vpjProps = buildVpjProperties(jobArgs, kafkaCreds, avroOutputPath, incrementalOneKeyPush);
     long backoffMs = VPJ_RETRY_INITIAL_BACKOFF_MS;
     for (int attempt = 1; attempt <= VPJ_MAX_ATTEMPTS; attempt++) {
       LOGGER.info("VPJ attempt {}/{} for store: {}", attempt, VPJ_MAX_ATTEMPTS, jobArgs.storeName);
@@ -760,6 +760,10 @@ public class WhatnotVenicePushJob {
         params.setHybridRewindSeconds(ONE_KEY_HYBRID_REWIND_SECONDS)
             .setHybridOffsetLagThreshold(ONE_KEY_HYBRID_OFFSET_LAG_THRESHOLD)
             .setIncrementalPushEnabled(true);
+        LOGGER.info(
+            "ONE_KEY store: configuring as hybrid (rewindSeconds={}, offsetLagThreshold={}) with incremental push enabled",
+            ONE_KEY_HYBRID_REWIND_SECONDS,
+            ONE_KEY_HYBRID_OFFSET_LAG_THRESHOLD);
       }
       LOGGER.info(
           "Store '{}' not found; creating with owner='{}', keySchema={}, valueSchema={}, compression={}, batchGetLimit={}, storageQuota={}, readQuota={}, partitionCount={}",
@@ -839,6 +843,9 @@ public class WhatnotVenicePushJob {
         "kafka.sasl.jaas.config",
         "org.apache.kafka.common.security.plain.PlainLoginModule required " + "username=\"" + kafkaCreds.username
             + "\" " + "password=\"" + kafkaCreds.password + "\";");
+    // Forward the kafka.* settings above to the incremental-push writer's producer; without this it
+    // defaults to PLAINTEXT and can't reach the SASL_SSL broker.
+    props.put("pass.through.config.prefixes.list", "kafka.");
 
     // VPJ operational settings
     props.put("controller.request.retry.attempts", "5");
