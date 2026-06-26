@@ -141,13 +141,10 @@ public class WhatnotVenicePushJob {
 
   private static final int DEFAULT_PARTITION_COUNT = 3;
 
-  // Hybrid-store config for ONE_KEY stores (written incrementally to a single version).
-  // Making a store hybrid requires a rewind time + a lag threshold
-
-  /** RT rewind window: how far back in time does a new server/version read from the RT topic  */
+  // RT rewind window: how far back in time does a new server/version read from the RT topic
   private static final long ONE_KEY_HYBRID_REWIND_SECONDS = TimeUnit.DAYS.toSeconds(7);
 
-  /** Readiness lag threshold: maximum lag before a replica is considered live*/
+  // Readiness lag threshold: maximum lag before a replica is considered live
   private static final long ONE_KEY_HYBRID_OFFSET_LAG_THRESHOLD =
       HybridStoreConfigImpl.DEFAULT_HYBRID_OFFSET_LAG_THRESHOLD;
 
@@ -737,8 +734,6 @@ public class WhatnotVenicePushJob {
           .setStorageQuotaInByte(DEFAULT_STORAGE_QUOTA_BYTES)
           .setReadQuotaInCU(DEFAULT_READ_QUOTA_CU)
           .setPartitionCount(DEFAULT_PARTITION_COUNT);
-      // ONE_KEY stores are written incrementally to avoid version-topic churn for a single key, which
-      // requires a hybrid store (real-time topic) with incremental push enabled.
       if (jobArgs.entityType == EntityType.ONE_KEY) {
         params.setHybridRewindSeconds(ONE_KEY_HYBRID_REWIND_SECONDS)
             .setHybridOffsetLagThreshold(ONE_KEY_HYBRID_OFFSET_LAG_THRESHOLD)
