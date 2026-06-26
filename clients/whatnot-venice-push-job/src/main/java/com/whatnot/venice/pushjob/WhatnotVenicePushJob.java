@@ -76,9 +76,12 @@ import org.apache.spark.sql.types.StructType;
  *   <li>Run standard {@link VenicePushJob} pointing at the S3 Avro directory</li>
  * </ol>
  *
- * <p>Required args: --controllerUrl, --storeName, --sfTable, --keyField, --valueFields, --entityType
+ * <p>Required args: --controllerUrl, --storeName, --sfTable, --entityName, --valueFields, --s3BasePath,
+ * --entityType. Plus --keyField for KEY_VALUE / KEY_VALUE_RANGE (not allowed for ONE_KEY), and --sortKey
+ * for KEY_VALUE_RANGE.
  * <br>Optional args: --clusterName (default: venice-cluster0), --valueSchema (default: simple schema),
- * --limit (default: no limit)
+ * --limit (default: no limit), --writeMetadata (default: true), --allowDuplicateKey,
+ * --createStoreIfNotExists
  *
  * <p>Example (simple schema):
  * <pre>
@@ -87,8 +90,10 @@ import org.apache.spark.sql.types.StructType;
  *     --controllerUrl http://controller-lb:5555 \
  *     --storeName my-store \
  *     --sfTable DBT.PRODUCTS.my_snowflake_table \
+ *     --entityName my_entity \
  *     --keyField key \
  *     --valueFields col1,col2,col3 \
+ *     --s3BasePath s3://my-bucket/avro \
  *     --entityType KEY_VALUE
  * </pre>
  *
@@ -99,8 +104,10 @@ import org.apache.spark.sql.types.StructType;
  *     --controllerUrl http://controller-lb:5555 \
  *     --storeName my-store \
  *     --sfTable DBT.PRODUCTS.my_snowflake_table \
+ *     --entityName my_entity \
  *     --keyField key \
  *     --valueFields col1,col2,col3 \
+ *     --s3BasePath s3://my-bucket/avro \
  *     --entityType KEY_VALUE \
  *     --valueSchema '{"type":"record","name":"MyStore","namespace":"com.whatnot.venice","fields":[...]}'
  * </pre>
@@ -134,29 +141,13 @@ public class WhatnotVenicePushJob {
 
   private static final int DEFAULT_PARTITION_COUNT = 3;
 
-  /*
-   * Required hybrid-store settings for ONE_KEY stores: ONE_KEY_HYBRID_REWIND_SECONDS and ONE_KEY_HYBRID_OFFSET_LAG_THRESHOLD
-   * ONE_KEY values are written via incremental writes only (after the initial push setting up the store).
-   */
+  // Hybrid-store config for ONE_KEY stores (written incrementally to a single version).
+  // Making a store hybrid requires a rewind time + a lag threshold
 
-  /**
-   * ONE_KEY_HYBRID_REWIND_SECONDS: How far back in the RT topic a catching-up replica replays. 
-   * Generous because:
-   * a. We want to make sure we capture the singleton value.
-   *    ONE_KEY entities have only one version and write updates incrementally (which writes to RT topic). 
-   *    So, a new replica would be hydrated via the version 1 topic + RT topic rather than from another replica 
-   *    (although this could be turned on via blob transfer). Given this, we want to make sure that the RT topic is rewound
-   *    far back enough to hydrate the new replica. For example, if we set this to 1 hour and the ONE_KEY entity is refreshed daily,
-   *    a new replica spinning up wouldn't capture the latest value from the RT topic.
-   * b. Since the ONE_KEY stores only handle singletons, we are not worried about storage, so might as well be safe.
-   */
+  /** RT rewind window: how far back in time does a new server/version read from the RT topic  */
   private static final long ONE_KEY_HYBRID_REWIND_SECONDS = TimeUnit.DAYS.toSeconds(7);
 
-  /**
-   * How many messages a replica may trail the end of the RT topic to be classified as "caught up" (and
-   * start serving). We keep Venice's standard default here (1000) because even with 7 days of data, a ONE_KEY
-   * entity should very quickly catch up.
-   */
+  /** Readiness lag threshold: maximum lag before a replica is considered live*/
   private static final long ONE_KEY_HYBRID_OFFSET_LAG_THRESHOLD =
       HybridStoreConfigImpl.DEFAULT_HYBRID_OFFSET_LAG_THRESHOLD;
 
@@ -271,16 +262,14 @@ public class WhatnotVenicePushJob {
     String snowflakePrivateKey = getSecret(SNOWFLAKE_SECRET_NAME);
     String pemKey = formatPrivateKey(snowflakePrivateKey);
 
-    boolean rangeMode = jobArgs.entityType == EntityType.KEY_VALUE_RANGE;
-    boolean oneKeyMode = jobArgs.entityType == EntityType.ONE_KEY;
-    LOGGER.info("Entity type: {} (rangeMode={}, oneKeyMode={})", jobArgs.entityType, rangeMode, oneKeyMode);
+    LOGGER.info("Entity type: {}", jobArgs.entityType);
 
     // Resolve value schema:
     // - KEY_VALUE_RANGE → fixed RangeEntityValue schema (per-entity fields live in JSON "fields")
     // - --valueSchema → user-supplied
     // - default → simple (single laser_simple_value JSON-blob field)
     String valueSchemaStr;
-    if (rangeMode) {
+    if (jobArgs.entityType == EntityType.KEY_VALUE_RANGE) {
       valueSchemaStr = RANGE_ENTITY_VALUE_SCHEMA;
       LOGGER.info("Using fixed RangeEntityValue schema");
     } else if (jobArgs.valueSchema != null) {
@@ -297,22 +286,23 @@ public class WhatnotVenicePushJob {
     // Complex stores carry the metadata blob in their guaranteed nullable laser_simple_value field,
     // so we never modify (or re-register) the user's value schema. Fail loudly if it's somehow
     // absent rather than silently dropping the metadata (from_json would ignore an unknown field).
-    if (jobArgs.writeMetadata && !rangeMode && !simpleMode && valueSchema.getField(SIMPLE_VALUE_FIELD) == null) {
+    if (jobArgs.writeMetadata && jobArgs.entityType != EntityType.KEY_VALUE_RANGE && !simpleMode
+        && valueSchema.getField(SIMPLE_VALUE_FIELD) == null) {
       throw new VeniceException(
           "Complex value schema must contain a nullable '" + SIMPLE_VALUE_FIELD
               + "' field to carry store metadata; add it or disable --writeMetadata");
     }
 
-    int currentVersion = ensureStoreExists(jobArgs, valueSchemaStr, oneKeyMode);
+    int currentVersion = ensureStoreExists(jobArgs, valueSchemaStr);
 
     // ONE_KEY pushes go incrementally to the real-time topic to avoid version-topic churn for a
     // single key, but incremental push needs a base version: the first push (no current version)
     // runs as a normal batch push to create it, and every push after that is incremental.
-    boolean incrementalOneKeyPush = oneKeyMode && currentVersion > NO_CURRENT_VERSION;
+    boolean incrementalOneKeyPush = jobArgs.entityType == EntityType.ONE_KEY && currentVersion > NO_CURRENT_VERSION;
     LOGGER.info(
-        "Push mode: {} (oneKeyMode={}, currentVersion={})",
+        "Push mode: {} (entityType={}, currentVersion={})",
         incrementalOneKeyPush ? "INCREMENTAL" : "BATCH",
-        oneKeyMode,
+        jobArgs.entityType,
         currentVersion);
 
     // Fetch key schema from Venice controller
@@ -322,7 +312,9 @@ public class WhatnotVenicePushJob {
     LOGGER.info("Value schema: {}", valueSchemaStr);
     LOGGER.info(
         "Value schema mode: {} (simpleMode={})",
-        rangeMode ? "RANGE" : simpleMode ? "SIMPLE (laser_simple_value)" : "COMPLEX (typed fields)",
+        jobArgs.entityType == EntityType.KEY_VALUE_RANGE
+            ? "RANGE"
+            : simpleMode ? "SIMPLE (laser_simple_value)" : "COMPLEX (typed fields)",
         simpleMode);
 
     // Exactly the fields the user listed — emitted verbatim into the value (range `fields` / simple value).
@@ -333,7 +325,8 @@ public class WhatnotVenicePushJob {
     // sort-key column, so it must be fetched; add it to the fetch set when the user didn't list it.
     // This never changes what's emitted — the sort key only appears in `fields` if it's in emitFields.
     List<String> fetchFields = emitFields;
-    if (rangeMode && emitFields.stream().noneMatch(f -> f.equalsIgnoreCase(jobArgs.sortKeyField))) {
+    if (jobArgs.entityType == EntityType.KEY_VALUE_RANGE
+        && emitFields.stream().noneMatch(f -> f.equalsIgnoreCase(jobArgs.sortKeyField))) {
       fetchFields = new ArrayList<>(emitFields);
       fetchFields.add(jobArgs.sortKeyField);
       LOGGER.info(
@@ -351,14 +344,10 @@ public class WhatnotVenicePushJob {
         .config("spark.sql.session.timeZone", "UTC")
         .getOrCreate();
 
-    String selectQuery = buildSelectQuery(
-        jobArgs.sfDatabase,
-        jobArgs.sfSchema,
-        jobArgs.sfTable,
-        jobArgs.keyField,
-        fetchFields,
-        jobArgs.limit,
-        oneKeyMode);
+    // ONE_KEY: the key is the entity name itself, passed as a SQL string literal ('<name>'::varchar).
+    String keyExpr = jobArgs.entityType == EntityType.ONE_KEY ? "'" + jobArgs.entityName + "'" : jobArgs.keyField;
+    String selectQuery =
+        buildSelectQuery(jobArgs.sfDatabase, jobArgs.sfSchema, jobArgs.sfTable, keyExpr, fetchFields, jobArgs.limit);
     LOGGER.info("Snowflake query:\n{}", selectQuery);
 
     Map<String, String> sfOptions = new HashMap<>();
@@ -386,7 +375,7 @@ public class WhatnotVenicePushJob {
     String metadataJson = jobArgs.writeMetadata ? fetchTableMetadataJson(spark, sfOptions, jobArgs) : null;
 
     Dataset<Row> df;
-    if (rangeMode) {
+    if (jobArgs.entityType == EntityType.KEY_VALUE_RANGE) {
       // Range entities: emit data rows (one per (key, day)) AND manifest rows (one per source key
       // listing the days that exist). Both share the RangeValue schema. The per-item `fields` JSON
       // holds exactly the user-listed value fields (assembled with the same variant-aware logic as
@@ -711,17 +700,11 @@ public class WhatnotVenicePushJob {
       String sfDatabase,
       String sfSchema,
       String sfTable,
-      String keyField,
+      String keyExpr,
       List<String> valueFields,
-      int limit,
-      boolean oneKeyMode) {
+      int limit) {
     StringBuilder sb = new StringBuilder();
-    // ONE_KEY entities are singletons whose key is a fixed literal (the entity name), not a column.
-    if (oneKeyMode) {
-      sb.append("SELECT '").append(keyField).append("' AS KEY");
-    } else {
-      sb.append("SELECT ").append(keyField).append("::varchar AS KEY");
-    }
+    sb.append("SELECT ").append(keyExpr).append("::varchar AS KEY");
     for (String field: valueFields) {
       sb.append(", ").append(field);
     }
@@ -738,7 +721,7 @@ public class WhatnotVenicePushJob {
    * for compression strategy and batch-get limit. Otherwise lets the subsequent key-schema fetch
    * surface the error.
    */
-  private static int ensureStoreExists(JobArgs jobArgs, String valueSchemaStr, boolean oneKeyMode) {
+  private static int ensureStoreExists(JobArgs jobArgs, String valueSchemaStr) {
     try (ControllerClient client = new ControllerClient(jobArgs.clusterName, jobArgs.controllerUrl)) {
       StoreResponse storeResp = client.getStore(jobArgs.storeName);
       if (!storeResp.isError()) {
@@ -756,7 +739,7 @@ public class WhatnotVenicePushJob {
           .setPartitionCount(DEFAULT_PARTITION_COUNT);
       // ONE_KEY stores are written incrementally to avoid version-topic churn for a single key, which
       // requires a hybrid store (real-time topic) with incremental push enabled.
-      if (oneKeyMode) {
+      if (jobArgs.entityType == EntityType.ONE_KEY) {
         params.setHybridRewindSeconds(ONE_KEY_HYBRID_REWIND_SECONDS)
             .setHybridOffsetLagThreshold(ONE_KEY_HYBRID_OFFSET_LAG_THRESHOLD)
             .setIncrementalPushEnabled(true);
@@ -891,6 +874,7 @@ public class WhatnotVenicePushJob {
         sfSchema,
         sfTable,
         argMap.get("--keyField"),
+        argMap.get("--entityName"),
         argMap.get("--valueFields"),
         argMap.get("--s3BasePath"),
         Integer.parseInt(argMap.getOrDefault("--limit", "-1")),
@@ -958,7 +942,8 @@ public class WhatnotVenicePushJob {
 
   static class JobArgs {
     private static final String USAGE = "Usage: --controllerUrl <url> --storeName <store> "
-        + "--sfTable <database>.<schema>.<table> " + "--keyField <field> --valueFields <f1,f2,...> "
+        + "--sfTable <database>.<schema>.<table> "
+        + "--entityName <name> --keyField <field> (keyField not allowed for ONE_KEY) " + "--valueFields <f1,f2,...> "
         + "[--clusterName <cluster>] [--valueSchema <json>] " + "[--s3BasePath <s3://bucket/>] [--limit <n>] "
         + "[--allowDuplicateKey <true|false>] [--createStoreIfNotExists <true|false>] "
         + "--entityType KEY_VALUE|KEY_VALUE_RANGE|ONE_KEY [--sortKey <field>] [--writeMetadata <true|false>]";
@@ -971,6 +956,7 @@ public class WhatnotVenicePushJob {
     final String sfSchema;
     final String sfTable;
     final String keyField;
+    final String entityName;
     final String valueFields;
     final String s3BasePath;
     final int limit; // -1 = no limit
@@ -989,6 +975,7 @@ public class WhatnotVenicePushJob {
         String sfSchema,
         String sfTable,
         String keyField,
+        String entityName,
         String valueFields,
         String s3BasePath,
         int limit,
@@ -997,9 +984,17 @@ public class WhatnotVenicePushJob {
         EntityType entityType,
         String sortKeyField,
         boolean writeMetadata) {
-      if (controllerUrl == null || storeName == null || sfTable == null || keyField == null || valueFields == null
+      if (controllerUrl == null || storeName == null || sfTable == null || entityName == null || valueFields == null
           || s3BasePath == null) {
         throw new IllegalArgumentException("Missing required arguments. " + USAGE);
+      }
+      if (entityType == EntityType.ONE_KEY) {
+        if (keyField != null) {
+          throw new IllegalArgumentException(
+              "--keyField is not supported for --entityType=ONE_KEY (the key is the entity name)");
+        }
+      } else if (keyField == null) {
+        throw new IllegalArgumentException("--keyField is required when --entityType=" + entityType);
       }
       if (entityType == EntityType.KEY_VALUE_RANGE) {
         if (sortKeyField == null) {
@@ -1014,7 +1009,7 @@ public class WhatnotVenicePushJob {
         }
       }
       if (entityType == EntityType.ONE_KEY && sortKeyField != null) {
-        throw new IllegalArgumentException("--sortKey is not supported for --entityType=ONE_KEY (singleton key)");
+        throw new IllegalArgumentException("--sortKey is not supported for --entityType=ONE_KEY");
       }
       this.controllerUrl = controllerUrl;
       this.clusterName = clusterName;
@@ -1024,6 +1019,7 @@ public class WhatnotVenicePushJob {
       this.sfSchema = sfSchema;
       this.sfTable = sfTable;
       this.keyField = keyField;
+      this.entityName = entityName;
       this.valueFields = valueFields;
       this.s3BasePath = s3BasePath.endsWith("/") ? s3BasePath : s3BasePath + "/";
       this.limit = limit;
