@@ -62,7 +62,7 @@ import org.apache.spark.sql.types.StructType;
  *
  * <p>Value schema modes:
  * <ul>
- *   <li><b>Simple</b> (default) — value schema is a record with a single {@code laser_simple_value} field.
+ *   <li><b>Simple</b> (default) — value schema is a record with a single {@code __laser_reserved_field} field.
  *       The --valueFields columns are JSON-stringified into that field. Compatible with existing Laser behavior.</li>
  *   <li><b>Complex</b> — value schema is a record with typed fields. Activated by passing --valueSchema.
  *       Each Snowflake column maps to a field in the schema.</li>
@@ -158,7 +158,7 @@ public class WhatnotVenicePushJob {
   private static final long VPJ_RETRY_JITTER_MS = TimeUnit.SECONDS.toMillis(60);
 
   /** Reserved field name for the simple (JSON blob) schema mode. */
-  static final String SIMPLE_VALUE_FIELD = "laser_simple_value";
+  static final String SIMPLE_VALUE_FIELD = "__laser_reserved_field";
 
   /**
    * Reserved Venice key under which the single store-level metadata row is written.
@@ -191,11 +191,11 @@ public class WhatnotVenicePushJob {
    * Fixed Avro value schema for KEY_VALUE_RANGE entities. Three kinds of rows share this schema:
    * <ul>
    *   <li><b>Data row</b> (key = {@code "<source>#<yyyy-MM-dd>"}): {@code items} populated,
-   *       {@code available_dates} and {@code laser_simple_value} null.</li>
+   *       {@code available_dates} and {@code __laser_reserved_field} null.</li>
    *   <li><b>Manifest row</b> (key = bare {@code "<source>"}): {@code available_dates} populated,
-   *       {@code items} and {@code laser_simple_value} null. Used by the client to enumerate days
+   *       {@code items} and {@code __laser_reserved_field} null. Used by the client to enumerate days
    *       that exist for a key when the requested range is too wide to fan out blindly.</li>
-   *   <li><b>Metadata row</b> (key = {@link #METADATA_KEY}): {@code laser_simple_value} holds
+   *   <li><b>Metadata row</b> (key = {@link #METADATA_KEY}): {@code __laser_reserved_field} holds
    *       the store-level push metadata JSON; {@code items} and {@code available_dates} null.</li>
    * </ul>
    * sort_key is long seconds since epoch (UTC). available_dates is a map of "yyyy-MM-dd" date ->
@@ -232,7 +232,7 @@ public class WhatnotVenicePushJob {
   }
 
   /**
-   * Detects whether the value schema is in simple mode (single laser_simple_value field).
+   * Detects whether the value schema is in simple mode (single __laser_reserved_field field).
    */
   static boolean isSimpleSchema(Schema valueSchema) {
     return valueSchema.getType() == Schema.Type.RECORD && valueSchema.getFields().size() == 1
@@ -264,7 +264,7 @@ public class WhatnotVenicePushJob {
     // Resolve value schema:
     // - KEY_VALUE_RANGE → fixed RangeEntityValue schema (per-entity fields live in JSON "fields")
     // - --valueSchema → user-supplied
-    // - default → simple (single laser_simple_value JSON-blob field)
+    // - default → simple (single __laser_reserved_field JSON-blob field)
     String valueSchemaStr;
     if (jobArgs.entityType == EntityType.KEY_VALUE_RANGE) {
       valueSchemaStr = RANGE_ENTITY_VALUE_SCHEMA;
@@ -280,7 +280,7 @@ public class WhatnotVenicePushJob {
     Schema valueSchema = new Schema.Parser().parse(valueSchemaStr);
     boolean simpleMode = isSimpleSchema(valueSchema);
 
-    // Complex stores carry the metadata blob in their guaranteed nullable laser_simple_value field,
+    // Complex stores carry the metadata blob in their guaranteed nullable __laser_reserved_field field,
     // so we never modify (or re-register) the user's value schema. Fail loudly if it's somehow
     // absent rather than silently dropping the metadata (from_json would ignore an unknown field).
     if (jobArgs.writeMetadata && jobArgs.entityType != EntityType.KEY_VALUE_RANGE && !simpleMode
@@ -311,7 +311,7 @@ public class WhatnotVenicePushJob {
         "Value schema mode: {} (simpleMode={})",
         jobArgs.entityType == EntityType.KEY_VALUE_RANGE
             ? "RANGE"
-            : simpleMode ? "SIMPLE (laser_simple_value)" : "COMPLEX (typed fields)",
+            : simpleMode ? "SIMPLE (__laser_reserved_field)" : "COMPLEX (typed fields)",
         simpleMode);
 
     // Exactly the fields the user listed — emitted verbatim into the value (range `fields` / simple value).
@@ -391,7 +391,7 @@ public class WhatnotVenicePushJob {
     } else {
       Column jsonValue = buildValueJsonColumn(emitFields, variantCols);
       if (simpleMode) {
-        // Value side: a record with a single laser_simple_value field holding the JSON string verbatim.
+        // Value side: a record with a single __laser_reserved_field field holding the JSON string verbatim.
         df = rawDf.select(
             struct(col("KEY").alias("key"), struct(jsonValue.alias(SIMPLE_VALUE_FIELD)).alias("value")).alias("row"))
             .select("row.*");
