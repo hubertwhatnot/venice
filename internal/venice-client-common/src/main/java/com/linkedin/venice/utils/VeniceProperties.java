@@ -29,6 +29,14 @@ public class VeniceProperties implements Serializable {
   private static final long serialVersionUID = 1L;
   private static final VeniceProperties EMPTY = new VeniceProperties();
 
+  /**
+   * Substring of property keys whose values hold credentials (e.g. {@code kafka.sasl.jaas.config}
+   * contains the SASL username/password) and therefore must not appear in {@link #toString()} output,
+   * which is used for logging.
+   */
+  private static final String SASL_JAAS_CONFIG = "sasl.jaas.config";
+  private static final String REDACTED = "<redacted>";
+
   private final Map<String, String> props;
 
   /**
@@ -223,7 +231,7 @@ public class VeniceProperties implements Serializable {
       }
       builder.append(entry.getKey());
       builder.append(": ");
-      builder.append(entry.getValue());
+      builder.append(entry.getKey().contains(SASL_JAAS_CONFIG) ? REDACTED : entry.getValue());
     });
     if (prettyPrint && !props.isEmpty()) {
       builder.append("\n");
