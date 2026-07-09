@@ -963,7 +963,7 @@ public class WhatnotVenicePushJob {
     final EntityType entityType; // KEY_VALUE, KEY_VALUE_RANGE, or ONE_KEY
     final String sortKeyField; // required when entityType=KEY_VALUE_RANGE
     final boolean writeMetadata; // write the store-level metadata row (default true)
-    final boolean readComputeEnabled; // enable read compute (projections); default true
+    final boolean readComputeEnabled; // enable read compute (default true)
 
     JobArgs(
         String controllerUrl,
