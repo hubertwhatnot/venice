@@ -241,4 +241,24 @@ public class VenicePropertiesTest {
     String emptyResult = VeniceProperties.mapToString(emptyMap);
     assertEquals(emptyResult, "");
   }
+
+  @Test
+  public void testToStringRedactsSaslJaasConfig() {
+    String secret = "org.apache.kafka.common.security.plain.PlainLoginModule required "
+        + "username=\"my-api-key\" password=\"my-api-secret\";";
+    Map<String, String> map = new HashMap<>();
+    map.put("kafka.sasl.jaas.config", secret);
+    map.put("sasl.jaas.config", secret);
+    map.put("kafka.bootstrap.servers", "broker:9092");
+    VeniceProperties props = new VeniceProperties(map);
+
+    for (boolean prettyPrint: new boolean[] { true, false }) {
+      String result = props.toString(prettyPrint);
+      Assert.assertFalse(result.contains("my-api-key"), "SASL credentials leaked: " + result);
+      Assert.assertFalse(result.contains("my-api-secret"), "SASL credentials leaked: " + result);
+      Assert.assertTrue(result.contains("kafka.sasl.jaas.config: <redacted>"));
+      Assert.assertTrue(result.contains("sasl.jaas.config: <redacted>"));
+      Assert.assertTrue(result.contains("kafka.bootstrap.servers: broker:9092"));
+    }
+  }
 }
