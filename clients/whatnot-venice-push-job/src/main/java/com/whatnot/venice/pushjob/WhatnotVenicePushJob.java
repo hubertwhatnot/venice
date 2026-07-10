@@ -733,7 +733,8 @@ public class WhatnotVenicePushJob {
           .setBatchGetLimit(DEFAULT_BATCH_GET_LIMIT)
           .setStorageQuotaInByte(DEFAULT_STORAGE_QUOTA_BYTES)
           .setReadQuotaInCU(DEFAULT_READ_QUOTA_CU)
-          .setPartitionCount(DEFAULT_PARTITION_COUNT);
+          .setPartitionCount(DEFAULT_PARTITION_COUNT)
+          .setReadComputationEnabled(jobArgs.readComputeEnabled);
       if (jobArgs.entityType == EntityType.ONE_KEY) {
         params.setHybridRewindSeconds(ONE_KEY_HYBRID_REWIND_SECONDS)
             .setHybridOffsetLagThreshold(ONE_KEY_HYBRID_OFFSET_LAG_THRESHOLD)
@@ -877,7 +878,8 @@ public class WhatnotVenicePushJob {
         Boolean.parseBoolean(argMap.getOrDefault("--createStoreIfNotExists", "false")),
         EntityType.fromArg(argMap.get("--entityType")),
         argMap.get("--sortKey"),
-        Boolean.parseBoolean(argMap.getOrDefault("--writeMetadata", "true")));
+        Boolean.parseBoolean(argMap.getOrDefault("--writeMetadata", "true")),
+        Boolean.parseBoolean(argMap.getOrDefault("--readComputeEnabled", "true")));
   }
 
   private static String getSecret(String secretName) {
@@ -941,7 +943,8 @@ public class WhatnotVenicePushJob {
         + "--entityName <name> --keyField <field> (keyField not allowed for ONE_KEY) " + "--valueFields <f1,f2,...> "
         + "[--clusterName <cluster>] [--valueSchema <json>] " + "[--s3BasePath <s3://bucket/>] [--limit <n>] "
         + "[--allowDuplicateKey <true|false>] [--createStoreIfNotExists <true|false>] "
-        + "--entityType KEY_VALUE|KEY_VALUE_RANGE|ONE_KEY [--sortKey <field>] [--writeMetadata <true|false>]";
+        + "--entityType KEY_VALUE|KEY_VALUE_RANGE|ONE_KEY [--sortKey <field>] [--writeMetadata <true|false>] "
+        + "[--readComputeEnabled <true|false>]";
 
     final String controllerUrl;
     final String clusterName;
@@ -960,6 +963,7 @@ public class WhatnotVenicePushJob {
     final EntityType entityType; // KEY_VALUE, KEY_VALUE_RANGE, or ONE_KEY
     final String sortKeyField; // required when entityType=KEY_VALUE_RANGE
     final boolean writeMetadata; // write the store-level metadata row (default true)
+    final boolean readComputeEnabled; // enable read compute (default true)
 
     JobArgs(
         String controllerUrl,
@@ -978,7 +982,8 @@ public class WhatnotVenicePushJob {
         boolean createStoreIfNotExists,
         EntityType entityType,
         String sortKeyField,
-        boolean writeMetadata) {
+        boolean writeMetadata,
+        boolean readComputeEnabled) {
       if (controllerUrl == null || storeName == null || sfTable == null || entityName == null || valueFields == null
           || s3BasePath == null) {
         throw new IllegalArgumentException("Missing required arguments. " + USAGE);
@@ -1023,6 +1028,7 @@ public class WhatnotVenicePushJob {
       this.entityType = entityType;
       this.sortKeyField = sortKeyField;
       this.writeMetadata = writeMetadata;
+      this.readComputeEnabled = readComputeEnabled;
     }
   }
 
