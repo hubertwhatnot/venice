@@ -21,6 +21,7 @@ import com.amazonaws.services.secretsmanager.model.ListSecretsResult;
 import com.amazonaws.services.secretsmanager.model.SecretListEntry;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.linkedin.avroutil1.compatibility.AvroCompatibilityHelper;
 import com.linkedin.venice.compression.CompressionStrategy;
 import com.linkedin.venice.controllerapi.ControllerClient;
@@ -33,7 +34,6 @@ import com.linkedin.venice.hadoop.VenicePushJob;
 import com.linkedin.venice.meta.HybridStoreConfigImpl;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -54,6 +54,11 @@ import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.avro.SchemaConverters;
 import org.apache.spark.sql.functions;
+import org.apache.spark.sql.types.ArrayType;
+import org.apache.spark.sql.types.DataType;
+import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.MapType;
+import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
 
 
@@ -595,14 +600,20 @@ public class WhatnotVenicePushJob {
 
   /**
    * Builds the single metadata row: Venice key {@link #METADATA_KEY} in every mode (simple,
-   * complex, and range). Value matches {@code valueSparkSchema}, with the metadata JSON placed in
-   * the {@link #SIMPLE_VALUE_FIELD} field and all other value fields null. Reuses from_json so the
-   * value struct matches the data rows exactly for unionByName.
+   * complex, and range). The metadata JSON goes into the {@link #SIMPLE_VALUE_FIELD} field.
+   * Nullable value fields stay null, but non-nullable (strict) fields cannot hold null under the
+   * value schema, so they are filled with inert zero values: "" / 0 / 0.0 / false / [] / {} and
+   * recursively zero-filled records. Consumers only ever project {@link #SIMPLE_VALUE_FIELD} under
+   * the metadata key, so the placeholders are never observed. Reuses from_json so the value struct
+   * matches the data rows exactly for unionByName.
    */
   private static Dataset<Row> buildMetadataRow(SparkSession spark, StructType valueSparkSchema, String metadataJson) {
     String valueJson;
     try {
-      valueJson = new ObjectMapper().writeValueAsString(Collections.singletonMap(SIMPLE_VALUE_FIELD, metadataJson));
+      ObjectMapper mapper = new ObjectMapper();
+      ObjectNode value = zeroFilledRecord(mapper, valueSparkSchema);
+      value.put(SIMPLE_VALUE_FIELD, metadataJson);
+      valueJson = mapper.writeValueAsString(value);
     } catch (Exception e) {
       throw new VeniceException("Failed to build metadata row value JSON", e);
     }
@@ -611,6 +622,45 @@ public class WhatnotVenicePushJob {
             struct(lit(METADATA_KEY).alias("key"), from_json(lit(valueJson), valueSparkSchema).alias("value"))
                 .alias("row"))
         .select("row.*");
+  }
+
+  /**
+   * A JSON object with every non-nullable field of {@code schema} set to its type's zero value.
+   * Nullable fields are omitted: from_json yields null for them, which their union accepts.
+   */
+  static ObjectNode zeroFilledRecord(ObjectMapper mapper, StructType schema) {
+    ObjectNode node = mapper.createObjectNode();
+    for (StructField field: schema.fields()) {
+      if (!field.nullable()) {
+        node.set(field.name(), zeroValue(mapper, field.dataType()));
+      }
+    }
+    return node;
+  }
+
+  private static JsonNode zeroValue(ObjectMapper mapper, DataType type) {
+    if (type instanceof StructType) {
+      return zeroFilledRecord(mapper, (StructType) type);
+    }
+    if (type instanceof ArrayType) {
+      return mapper.createArrayNode();
+    }
+    if (type instanceof MapType) {
+      return mapper.createObjectNode();
+    }
+    if (type.equals(DataTypes.StringType)) {
+      return mapper.getNodeFactory().textNode("");
+    }
+    if (type.equals(DataTypes.BooleanType)) {
+      return mapper.getNodeFactory().booleanNode(false);
+    }
+    if (type.equals(DataTypes.DoubleType) || type.equals(DataTypes.FloatType)) {
+      return mapper.getNodeFactory().numberNode(0.0d);
+    }
+    if (type.equals(DataTypes.LongType) || type.equals(DataTypes.IntegerType)) {
+      return mapper.getNodeFactory().numberNode(0L);
+    }
+    throw new VeniceException("No zero value for non-nullable metadata-row field of type " + type);
   }
 
   /**
