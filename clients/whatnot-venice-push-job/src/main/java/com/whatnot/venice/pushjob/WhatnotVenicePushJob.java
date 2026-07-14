@@ -34,6 +34,7 @@ import com.linkedin.venice.hadoop.VenicePushJob;
 import com.linkedin.venice.meta.HybridStoreConfigImpl;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -161,6 +162,13 @@ public class WhatnotVenicePushJob {
   private static final long VPJ_RETRY_INITIAL_BACKOFF_MS = TimeUnit.MINUTES.toMillis(2);
   private static final long VPJ_RETRY_MAX_BACKOFF_MS = TimeUnit.MINUTES.toMillis(5);
   private static final long VPJ_RETRY_JITTER_MS = TimeUnit.SECONDS.toMillis(60);
+
+  /**
+   * from_json parse options: FAILFAST makes an unconvertible field (e.g. fractional number where
+   * the schema says long) fail the task at parse time with the offending record, instead of
+   * PERMISSIVE's silent null that only fails later at the Avro writer.
+   */
+  private static final Map<String, String> FROM_JSON_OPTIONS = Collections.singletonMap("mode", "FAILFAST");
 
   /** Reserved field name for the simple (JSON blob) schema mode. */
   static final String SIMPLE_VALUE_FIELD = "__laser_reserved_field";
@@ -402,10 +410,17 @@ public class WhatnotVenicePushJob {
             .select("row.*");
       } else {
         // Value side: parse the assembled JSON into a typed struct matching the value schema.
+        // FAILFAST: the default PERMISSIVE mode silently nulls any field whose JSON value can't be
+        // converted to the schema type (e.g. a fractional number into a long), and the null only
+        // explodes later at the Avro writer with a misleading message. Fail at parse time instead,
+        // with the offending record in the error. Genuinely-null source data in a strict field is
+        // NOT caught here (to_json drops null fields, and an absent key parses to null in any
+        // mode) — that case still fails at the Avro writer, where the null message is accurate.
         StructType valueSparkSchema = (StructType) SchemaConverters.toSqlType(valueSchema).dataType();
         LOGGER.info("Spark value schema (complex mode):\n{}", valueSparkSchema.treeString());
-        df = rawDf
-            .select(struct(col("KEY").alias("key"), from_json(jsonValue, valueSparkSchema).alias("value")).alias("row"))
+        df = rawDf.select(
+            struct(col("KEY").alias("key"), from_json(jsonValue, valueSparkSchema, FROM_JSON_OPTIONS).alias("value"))
+                .alias("row"))
             .select("row.*");
       }
     }
@@ -619,8 +634,9 @@ public class WhatnotVenicePushJob {
     }
     return spark.range(1)
         .select(
-            struct(lit(METADATA_KEY).alias("key"), from_json(lit(valueJson), valueSparkSchema).alias("value"))
-                .alias("row"))
+            struct(
+                lit(METADATA_KEY).alias("key"),
+                from_json(lit(valueJson), valueSparkSchema, FROM_JSON_OPTIONS).alias("value")).alias("row"))
         .select("row.*");
   }
 
