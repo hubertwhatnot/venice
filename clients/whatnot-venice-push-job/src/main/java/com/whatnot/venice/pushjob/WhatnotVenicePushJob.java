@@ -303,7 +303,23 @@ public class WhatnotVenicePushJob {
               + "' field to carry store metadata; add it or disable --writeMetadata");
     }
 
-    int currentVersion = ensureStoreExists(jobArgs, valueSchemaStr);
+    // Only look up the store here — creation is deferred until after the Avro write below has
+    // proven the data against the value schema. Value schemas are append-only in Venice (they can
+    // be superseded but never replaced), so registering one before the data validates risks
+    // permanently poisoning a new store's schema history when the data turns out to mismatch.
+    StoreResponse storeResp = fetchStore(jobArgs);
+    boolean storeExists = !storeResp.isError();
+    if (!storeExists && !jobArgs.createStoreIfNotExists) {
+      throw new VeniceException(
+          "Store '" + jobArgs.storeName + "' not found (controller said: " + storeResp.getError()
+              + "); pass --createStoreIfNotExists true to create it");
+    }
+    int currentVersion = storeExists ? storeResp.getStore().getCurrentVersion() : NO_CURRENT_VERSION;
+    LOGGER.info(
+        storeExists
+            ? "Store '{}' exists; proceeding with push"
+            : "Store '{}' not found; it will be created after the data validates against the value schema",
+        jobArgs.storeName);
 
     // ONE_KEY pushes go incrementally to the real-time topic to avoid version-topic churn for a
     // single key, but incremental push needs a base version: the first push (no current version)
@@ -315,9 +331,15 @@ public class WhatnotVenicePushJob {
         jobArgs.entityType,
         currentVersion);
 
-    // Fetch key schema from Venice controller
-    LOGGER.info("Fetching key schema from Venice controller...");
-    SchemaInfo schemaInfo = fetchKeySchema(jobArgs);
+    // Key schema: from the controller for existing stores; the creation default for deferred ones
+    // (createStore below registers exactly DEFAULT_KEY_SCHEMA, so the two always agree).
+    SchemaInfo schemaInfo;
+    if (storeExists) {
+      LOGGER.info("Fetching key schema from Venice controller...");
+      schemaInfo = fetchKeySchema(jobArgs);
+    } else {
+      schemaInfo = new SchemaInfo(DEFAULT_KEY_SCHEMA);
+    }
     LOGGER.info("Key schema:   {}", schemaInfo.keySchemaStr);
     LOGGER.info("Value schema: {}", valueSchemaStr);
     LOGGER.info(
@@ -440,6 +462,13 @@ public class WhatnotVenicePushJob {
     LOGGER.info("Writing Avro to {}", avroOutputPath);
     df.write().format("avro").option("avroSchema", combinedSchema.toString()).save(avroOutputPath);
     LOGGER.info("Avro files written to: {}", avroOutputPath);
+
+    // The write above is the data<->schema tripwire: FAILFAST from_json catches type mismatches
+    // and the strict Avro writer catches nulls in non-nullable fields. Only data that survived
+    // both may create the store — so a wrong schema is never registered.
+    if (!storeExists) {
+      createStore(jobArgs, valueSchemaStr);
+    }
 
     // Push Avro files to Venice via Kafka, retrying transient controller kills
     // (e.g., during a chart rollout that briefly trips OfflinePushMonitor).
@@ -778,29 +807,31 @@ public class WhatnotVenicePushJob {
     return sb.toString();
   }
 
-  /**
-   * Verifies the store exists. If it doesn't and {@code --createStoreIfNotExists} is set, creates it
-   * with a default {@code "string"} key schema, the resolved value schema, and Whatnot defaults
-   * for compression strategy and batch-get limit. Otherwise lets the subsequent key-schema fetch
-   * surface the error.
-   */
-  private static int ensureStoreExists(JobArgs jobArgs, String valueSchemaStr) {
+  /** Looks up the store on the controller; an error response means "does not exist". */
+  private static StoreResponse fetchStore(JobArgs jobArgs) {
     try (ControllerClient client = new ControllerClient(jobArgs.clusterName, jobArgs.controllerUrl)) {
-      StoreResponse storeResp = client.getStore(jobArgs.storeName);
-      if (!storeResp.isError()) {
-        LOGGER.info("Store '{}' exists; proceeding with push", jobArgs.storeName);
-        return storeResp.getStore().getCurrentVersion();
-      }
-      if (!jobArgs.createStoreIfNotExists) {
-        LOGGER.info("Store '{}' not found (controller said: {})", jobArgs.storeName, storeResp.getError());
-        return NO_CURRENT_VERSION;
-      }
+      return client.getStore(jobArgs.storeName);
+    }
+  }
+
+  /**
+   * Creates the store with a default {@code "string"} key schema, the resolved value schema, and
+   * Whatnot defaults for compression strategy and batch-get limit. Called only after the Avro
+   * write has validated the data against the value schema — never before, so a data<->schema
+   * mismatch can't leave a wrong (and irreplaceable) schema registered on a fresh store.
+   */
+  private static void createStore(JobArgs jobArgs, String valueSchemaStr) {
+    try (ControllerClient client = new ControllerClient(jobArgs.clusterName, jobArgs.controllerUrl)) {
       UpdateStoreQueryParams params = new UpdateStoreQueryParams().setCompressionStrategy(DEFAULT_COMPRESSION_STRATEGY)
           .setBatchGetLimit(DEFAULT_BATCH_GET_LIMIT)
           .setStorageQuotaInByte(DEFAULT_STORAGE_QUOTA_BYTES)
           .setReadQuotaInCU(DEFAULT_READ_QUOTA_CU)
           .setPartitionCount(DEFAULT_PARTITION_COUNT)
-          .setReadComputationEnabled(jobArgs.readComputeEnabled);
+          .setReadComputationEnabled(jobArgs.readComputeEnabled)
+          // Let VPJ register evolved value schemas itself (new nullable fields from dbt, etc.).
+          // The controller still enforces FULL compatibility on every registration, and by this
+          // point the Avro write has already validated the data against the schema being pushed.
+          .setAutoSchemaPushJobEnabled(true);
       if (jobArgs.entityType == EntityType.ONE_KEY) {
         params.setHybridRewindSeconds(ONE_KEY_HYBRID_REWIND_SECONDS)
             .setHybridOffsetLagThreshold(ONE_KEY_HYBRID_OFFSET_LAG_THRESHOLD)
@@ -827,7 +858,6 @@ public class WhatnotVenicePushJob {
         throw new RuntimeException("Failed to create store '" + jobArgs.storeName + "': " + createResp.getError());
       }
       LOGGER.info("Store '{}' created", jobArgs.storeName);
-      return NO_CURRENT_VERSION;
     }
   }
 
