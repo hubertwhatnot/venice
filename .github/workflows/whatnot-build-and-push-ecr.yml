@@ -2,6 +2,11 @@ name: Whatnot Build and Push to ECR
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version override for dev/test builds (e.g. dev-loadtest-1). Leave empty for a normal release: version is derived as {upstreamBase}-{shortSha} and the tag is pushed back to the repo."
+        required: false
+        type: string
 
 permissions:
   id-token: write
@@ -36,20 +41,38 @@ jobs:
           git remote add upstream https://github.com/linkedin/venice || true
           git fetch upstream --tags
 
-      - name: Derive release version
+      - name: Resolve version
+        env:
+          VERSION_OVERRIDE: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          # Nearest upstream release tag reachable from HEAD (fork release tags like
-          # 0.4.833-8675f51 contain '-' and are excluded), plus HEAD's short sha —
-          # reproduces the existing {upstreamBase}-{shortSha} tag convention without
-          # anyone having to create and push the tag by hand.
-          if ! BASE=$(git describe --tags --match '0.4.*' --exclude '*-*' --abbrev=0 2>/dev/null); then
-            echo "::error title=No base tag::No upstream release tag (0.4.*) reachable from HEAD — did the upstream tag fetch fail?"
-            exit 1
+          if [[ -n "$VERSION_OVERRIDE" ]]; then
+            # Dev/test build: use the given label verbatim so the images are visibly
+            # not a release, and skip the tag push-back.
+            VERSION="$VERSION_OVERRIDE"
+            IS_RELEASE=false
+            echo "Using version override (dev build): $VERSION"
+          else
+            # Nearest upstream release tag reachable from HEAD (fork release tags like
+            # 0.4.833-8675f51 contain '-' and are excluded), plus HEAD's short sha —
+            # reproduces the existing {upstreamBase}-{shortSha} tag convention without
+            # anyone having to create and push the tag by hand.
+            if ! BASE=$(git describe --tags --match '0.4.*' --exclude '*-*' --abbrev=0 2>/dev/null); then
+              echo "::error title=No base tag::No upstream release tag (0.4.*) reachable from HEAD — did the upstream tag fetch fail?"
+              exit 1
+            fi
+            VERSION="${BASE}-$(git rev-parse --short=7 HEAD)"
+            # Only dispatches from main push a release tag; dev-branch builds stay
+            # traceable via the sha embedded in the version without polluting tags.
+            if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+              IS_RELEASE=true
+            else
+              IS_RELEASE=false
+            fi
+            echo "Derived version: $VERSION (release: $IS_RELEASE)"
           fi
-          VERSION="${BASE}-$(git rev-parse --short=7 HEAD)"
-          echo "Derived version: $VERSION"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "IS_RELEASE=$IS_RELEASE" >> "$GITHUB_ENV"
 
       - name: Configure AWS credentials via OIDC
         uses: aws-actions/configure-aws-credentials@v4
@@ -82,6 +105,7 @@ jobs:
           done
 
       - name: Push release tag
+        if: env.IS_RELEASE == 'true'
         run: |
           set -euo pipefail
           if git rev-parse --verify --quiet "refs/tags/$VERSION" >/dev/null; then
