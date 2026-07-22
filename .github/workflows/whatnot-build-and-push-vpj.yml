@@ -1,7 +1,9 @@
 name: Whatnot Build and Push VPJ jar
 
 # Builds the whatnot-venice-push-job fat jar once and fans it out to each
-# env's Venice bucket under artifacts/whatnot-vpj/, keyed by version:
+# env's Venice bucket (dev, load1, stage, then prod — non-prod legs run first
+# so a bad artifact fails before reaching prod) under artifacts/whatnot-vpj/,
+# keyed by version:
 #
 #   s3://{bucket}/artifacts/whatnot-vpj/whatnot-venice-push-job-{VERSION}-all.jar
 #
@@ -26,6 +28,8 @@ permissions:
 env:
   AWS_REGION: us-east-1
   S3_PREFIX: artifacts/whatnot-vpj
+  DEV_BUCKET: use1-dev-venice-s3
+  LOAD1_BUCKET: use1-load1-venice-s3
   STAGE_BUCKET: use1-use1-data-stage-venice-s3
   PROD_BUCKET: use1-use1-data-prod-venice-s3
 
@@ -103,6 +107,47 @@ jobs:
           echo "JAR_PATH=${jars[0]}" >> "$GITHUB_ENV"
           echo "## Published VPJ jar (version: \`${VERSION}\`)" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Configure AWS credentials via OIDC (dev)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_VENICE_PUBLISH_ROLE_ARN_DEV }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Publish to dev bucket
+        env:
+          BUCKET: ${{ env.DEV_BUCKET }}
+        run: |
+          set -euo pipefail
+          # Immutability gate: never overwrite a published version. Skipping (not
+          # failing) makes re-dispatch after a partial failure safe: legs that
+          # already published are no-ops, missing legs catch up.
+          if aws s3api head-object --bucket "$BUCKET" --key "$S3_KEY" >/dev/null 2>&1; then
+            echo "::warning title=Already published::s3://${BUCKET}/${S3_KEY} exists — skipping upload (published jars are immutable)"
+            echo "- \`s3://${BUCKET}/${S3_KEY}\` — already existed, skipped" >> "$GITHUB_STEP_SUMMARY"
+          else
+            aws s3 cp "$JAR_PATH" "s3://${BUCKET}/${S3_KEY}"
+            echo "- \`s3://${BUCKET}/${S3_KEY}\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Configure AWS credentials via OIDC (load1)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_VENICE_PUBLISH_ROLE_ARN_LOAD1 }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Publish to load1 bucket
+        env:
+          BUCKET: ${{ env.LOAD1_BUCKET }}
+        run: |
+          set -euo pipefail
+          if aws s3api head-object --bucket "$BUCKET" --key "$S3_KEY" >/dev/null 2>&1; then
+            echo "::warning title=Already published::s3://${BUCKET}/${S3_KEY} exists — skipping upload (published jars are immutable)"
+            echo "- \`s3://${BUCKET}/${S3_KEY}\` — already existed, skipped" >> "$GITHUB_STEP_SUMMARY"
+          else
+            aws s3 cp "$JAR_PATH" "s3://${BUCKET}/${S3_KEY}"
+            echo "- \`s3://${BUCKET}/${S3_KEY}\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Configure AWS credentials via OIDC (stage)
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -114,9 +159,6 @@ jobs:
           BUCKET: ${{ env.STAGE_BUCKET }}
         run: |
           set -euo pipefail
-          # Immutability gate: never overwrite a published version. Skipping (not
-          # failing) makes re-dispatch after a partial failure safe: legs that
-          # already published are no-ops, missing legs catch up.
           if aws s3api head-object --bucket "$BUCKET" --key "$S3_KEY" >/dev/null 2>&1; then
             echo "::warning title=Already published::s3://${BUCKET}/${S3_KEY} exists — skipping upload (published jars are immutable)"
             echo "- \`s3://${BUCKET}/${S3_KEY}\` — already existed, skipped" >> "$GITHUB_STEP_SUMMARY"
