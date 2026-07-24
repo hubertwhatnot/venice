@@ -1820,16 +1820,37 @@ public class VenicePushJob implements AutoCloseable {
   }
 
   /**
+   * Substrings of config keys whose values hold credentials (e.g. {@code kafka.sasl.jaas.config} contains the
+   * SASL username/password). Their values must not be propagated into the push job details system store, where
+   * they would be persisted and logged by the controller.
+   */
+  private static final String[] SENSITIVE_CONFIG_KEY_PARTS =
+      { "sasl.jaas.config", "password", "secret", "credential", "token" };
+  private static final String REDACTED_CONFIG_VALUE = "<redacted>";
+
+  @VisibleForTesting
+  static boolean isSensitiveConfig(String configKey) {
+    String lowerCaseKey = configKey.toLowerCase();
+    for (String sensitivePart: SENSITIVE_CONFIG_KEY_PARTS) {
+      if (lowerCaseKey.contains(sensitivePart)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Configs should only be attached to the last event for a store version due to the size of these configs. i.e. should
    * only be attached when the overall status is a terminal state.
    */
-  private void updatePushJobDetailsWithConfigs() {
+  @VisibleForTesting
+  void updatePushJobDetailsWithConfigs() {
     try {
       int lastStatus = pushJobDetails.overallStatus.get(pushJobDetails.overallStatus.size() - 1).status;
       if (PushJobDetailsStatus.isTerminal(lastStatus)) {
         Map<CharSequence, CharSequence> pushJobConfigs = new HashMap<>();
         for (String key: props.keySet()) {
-          pushJobConfigs.put(key, props.getString(key));
+          pushJobConfigs.put(key, isSensitiveConfig(key) ? REDACTED_CONFIG_VALUE : props.getString(key));
         }
         if (!pushJobConfigs.containsKey(HEARTBEAT_ENABLED_CONFIG.getConfigName())) {
           pushJobConfigs

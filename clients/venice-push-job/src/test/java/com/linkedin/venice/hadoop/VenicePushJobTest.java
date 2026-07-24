@@ -109,6 +109,7 @@ import com.linkedin.venice.views.MaterializedView;
 import com.linkedin.venice.views.ViewUtils;
 import com.linkedin.venice.writer.VeniceWriter;
 import java.io.File;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -1052,6 +1053,40 @@ public class VenicePushJobTest {
       pushJob.sendPushJobDetailsToController(); // expected to throw an exception during serialization of push job
                                                 // details
       verify(client, never()).sendPushJobDetails(anyString(), anyInt(), any(byte[].class));
+    }
+  }
+
+  @Test
+  public void testPushJobDetailsConfigsRedactCredentials() {
+    String secret = "org.apache.kafka.common.security.plain.PlainLoginModule required "
+        + "username=\"my-api-key\" password=\"my-api-secret\";";
+    Properties props = getVpjRequiredProperties();
+    props.put("kafka.sasl.jaas.config", secret);
+    props.put("sasl.jaas.config", secret);
+    props.put("ssl.key.password", "hunter2");
+    props.put("s3.secret.access.key", "aws-secret");
+
+    try (VenicePushJob pushJob = getSpyVenicePushJob(props, null)) {
+      PushJobDetails pushJobDetails = pushJob.getPushJobDetails();
+      PushJobDetailsStatusTuple completed = new PushJobDetailsStatusTuple();
+      completed.status = PushJobDetailsStatus.COMPLETED.getValue();
+      completed.timestamp = System.currentTimeMillis();
+      pushJobDetails.overallStatus = new ArrayList<>(Collections.singletonList(completed));
+
+      pushJob.updatePushJobDetailsWithConfigs();
+
+      Map<CharSequence, CharSequence> configs = pushJobDetails.pushJobConfigs;
+      String rendered = configs.toString();
+      Assert.assertFalse(rendered.contains("my-api-key"), "SASL credentials leaked: " + rendered);
+      Assert.assertFalse(rendered.contains("my-api-secret"), "SASL credentials leaked: " + rendered);
+      Assert.assertFalse(rendered.contains("hunter2"), "SSL password leaked: " + rendered);
+      Assert.assertFalse(rendered.contains("aws-secret"), "AWS secret leaked: " + rendered);
+      assertEquals(configs.get("kafka.sasl.jaas.config").toString(), "<redacted>");
+      assertEquals(configs.get("sasl.jaas.config").toString(), "<redacted>");
+      assertEquals(configs.get("ssl.key.password").toString(), "<redacted>");
+      assertEquals(configs.get("s3.secret.access.key").toString(), "<redacted>");
+      // Non-sensitive configs pass through untouched
+      assertEquals(configs.get(VENICE_STORE_NAME_PROP).toString(), TEST_STORE);
     }
   }
 
