@@ -1,0 +1,173 @@
+[
+  {
+    "name": "slow-small-ineffective",
+    "partitionCount": 3,
+    "currentVersion": 4,
+    "compressionStrategy": "GZIP",
+    "pushDetails": {
+      "jobDurationInMs": 900000,
+      "totalNumberOfRecords": 1000,
+      "totalRawValueBytes": 10000,
+      "totalCompressedValueBytes": 8500,
+      "valueCompressionStrategy": 1,
+      "largestUncompressedValueSizeBytes": 500,
+      "overallStatus": [{"status": 1, "timestamp": 1000}]
+    }
+  },
+  {
+    "name": "fast-enough-effective",
+    "partitionCount": 10,
+    "currentVersion": 2,
+    "compressionStrategy": "GZIP",
+    "pushDetails": {
+      "jobDurationInMs": 300000,
+      "totalNumberOfRecords": 2000,
+      "totalRawValueBytes": 10000,
+      "totalCompressedValueBytes": 5000,
+      "valueCompressionStrategy": 1,
+      "largestUncompressedValueSizeBytes": 700,
+      "overallStatus": [{"status": 1, "timestamp": 2000}]
+    }
+  },
+  {
+    "name": "compression-hurts",
+    "partitionCount": 12,
+    "currentVersion": 1,
+    "compressionStrategy": "GZIP",
+    "pushDetails": {
+      "jobDurationInMs": 400000,
+      "totalNumberOfRecords": 3000,
+      "totalRawValueBytes": 10000,
+      "totalCompressedValueBytes": 11000,
+      "valueCompressionStrategy": 1,
+      "largestUncompressedValueSizeBytes": 900,
+      "overallStatus": [{"status": 1, "timestamp": 3000}]
+    }
+  },
+  {
+    "name": "strategy-mismatch",
+    "partitionCount": 10,
+    "currentVersion": 3,
+    "compressionStrategy": "GZIP",
+    "pushDetails": {
+      "jobDurationInMs": 100000,
+      "totalNumberOfRecords": 50,
+      "totalRawValueBytes": 1000,
+      "totalCompressedValueBytes": 2000,
+      "valueCompressionStrategy": 0,
+      "overallStatus": [{"status": 1, "timestamp": 3500}]
+    }
+  },
+  {
+    "name": "zstd-ineffective",
+    "partitionCount": 10,
+    "currentVersion": 2,
+    "compressionStrategy": "ZSTD_WITH_DICT",
+    "pushDetails": {
+      "jobDurationInMs": 100000,
+      "totalNumberOfRecords": 50,
+      "totalRawValueBytes": 1000,
+      "totalCompressedValueBytes": 900,
+      "valueCompressionStrategy": 3,
+      "overallStatus": [{"status": 1, "timestamp": 3600}]
+    }
+  },
+  {
+    "name": "plain-zstd-ineffective",
+    "partitionCount": 10,
+    "currentVersion": 2,
+    "compressionStrategy": "ZSTD",
+    "pushDetails": {
+      "jobDurationInMs": 100000,
+      "totalNumberOfRecords": 50,
+      "totalRawValueBytes": 1000,
+      "totalCompressedValueBytes": 900,
+      "valueCompressionStrategy": 2,
+      "overallStatus": [{"status": 1, "timestamp": 3700}]
+    }
+  },
+  {
+    "name": "exact-thresholds",
+    "partitionCount": 10,
+    "currentVersion": 2,
+    "compressionStrategy": "GZIP",
+    "pushDetails": {
+      "jobDurationInMs": 600000,
+      "totalNumberOfRecords": 50,
+      "totalRawValueBytes": 1000,
+      "totalCompressedValueBytes": 800,
+      "valueCompressionStrategy": 1,
+      "overallStatus": [{"status": 1, "timestamp": 3800}]
+    }
+  },
+  {
+    "name": "negative-counters",
+    "partitionCount": 10,
+    "currentVersion": 2,
+    "compressionStrategy": "GZIP",
+    "pushDetails": {
+      "jobDurationInMs": 100000,
+      "totalNumberOfRecords": 50,
+      "totalRawValueBytes": -1,
+      "totalCompressedValueBytes": -1,
+      "valueCompressionStrategy": 1,
+      "overallStatus": [{"status": 1, "timestamp": 3900}]
+    }
+  },
+  {
+    "name": "incomplete-push",
+    "partitionCount": 10,
+    "currentVersion": 2,
+    "compressionStrategy": "GZIP",
+    "pushDetails": {
+      "jobDurationInMs": 900000,
+      "totalNumberOfRecords": 50,
+      "totalRawValueBytes": 1000,
+      "totalCompressedValueBytes": 2000,
+      "valueCompressionStrategy": 1,
+      "overallStatus": [{"status": 6, "timestamp": 3950}]
+    }
+  },
+  {
+    "name": "no-op-small",
+    "partitionCount": 2,
+    "currentVersion": 1,
+    "compressionStrategy": "NO_OP",
+    "pushDetails": {
+      "jobDurationInMs": 100000,
+      "totalNumberOfRecords": 10,
+      "totalRawValueBytes": 100,
+      "totalCompressedValueBytes": 100,
+      "valueCompressionStrategy": 0,
+      "largestUncompressedValueSizeBytes": 10,
+      "overallStatus": [{"status": 1, "timestamp": 4000}]
+    }
+  },
+  {
+    "name": "missing-push-details",
+    "partitionCount": 8,
+    "currentVersion": 0,
+    "compressionStrategy": "GZIP",
+    "pushDetails": null
+  },
+  {
+    "name": "missing-current-push-details",
+    "partitionCount": 10,
+    "currentVersion": 2,
+    "compressionStrategy": "GZIP",
+    "pushDetails": null
+  },
+  {
+    "name": "venice_system_store_ignore_me",
+    "partitionCount": 1,
+    "currentVersion": 1,
+    "compressionStrategy": "GZIP",
+    "pushDetails": {
+      "jobDurationInMs": 9999999,
+      "totalRawValueBytes": 100,
+      "totalCompressedValueBytes": 200,
+      "valueCompressionStrategy": 1,
+      "overallStatus": [{"status": 1, "timestamp": 5000}]
+    }
+  }
+]
