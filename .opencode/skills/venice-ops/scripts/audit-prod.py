@@ -19,6 +19,7 @@ SYSTEM_STORE_PREFIX = "venice_system_store_"
 SLOW_PUSH_MS = 10 * 60 * 1000
 MIN_PARTITIONS = 10
 MIN_COMPRESSION_SAVINGS_PCT = 20.0
+MAX_VALUE_BYTES = 400 * 1024
 COMPRESSION_VALUES = {"NO_OP": 0, "GZIP": 1, "ZSTD": 2, "ZSTD_WITH_DICT": 3}
 
 
@@ -51,12 +52,16 @@ def analyze(stores):
             savings is not None
             and compressed * 100 > raw * (100 - MIN_COMPRESSION_SAVINGS_PCT)
         )
+        largest_value = details.get("largestUncompressedValueSizeBytes") if details else None
+        large_value = largest_value is not None and largest_value > MAX_VALUE_BYTES
         if slow:
             findings.append("slow push")
         if under_partitioned:
             findings.append("<10 partitions")
         if ineffective:
             findings.append("compression <20% savings")
+        if large_value:
+            findings.append("max value >400 KiB")
         rows.append(
             {
                 "name": name,
@@ -68,10 +73,11 @@ def analyze(stores):
                 "raw_bytes": raw,
                 "compressed_bytes": compressed,
                 "compression_savings_pct": savings,
-                "largest_value_bytes": details.get("largestUncompressedValueSizeBytes") if details else None,
+                "largest_value_bytes": largest_value,
                 "slow": slow,
                 "under_partitioned": under_partitioned,
                 "ineffective_compression": ineffective,
+                "large_value": large_value,
                 "findings": findings,
                 "push_details_missing": store.get("currentVersion", 0) > 0 and details is None,
                 "overall_status": details.get("overallStatus") if details else None,
@@ -96,6 +102,10 @@ def fmt_pct(value):
     return "n/a" if value is None else f"{value:.1f}%"
 
 
+def fmt_kib(value):
+    return "n/a" if value is None or value < 0 else f"{value / 1024:.2f}"
+
+
 def table(rows, columns):
     print("| " + " | ".join(label for label, _ in columns) + " |")
     print("|" + "|".join("---" for _ in columns) + "|")
@@ -111,10 +121,18 @@ def print_report(rows):
         (row for row in rows if row["ineffective_compression"]),
         key=lambda row: row["compression_savings_pct"],
     )
+    large = sorted(
+        (row for row in rows if row["large_value"]),
+        key=lambda row: row["largest_value_bytes"],
+        reverse=True,
+    )
     missing = [row for row in rows if row["push_details_missing"]]
 
     print("# Venice data-prod entity audit")
-    print("\nThresholds: latest completed push >10 minutes; configured partitions <10; enabled compression savings <20%.")
+    print(
+        "\nThresholds: latest completed push >10 minutes; configured partitions <10; "
+        "enabled compression savings <20%; maximum uncompressed value >400 KiB."
+    )
     print("\n## Summary")
     table(
         [
@@ -123,6 +141,7 @@ def print_report(rows):
             {"metric": "Slow latest completed pushes", "count": len(slow)},
             {"metric": "Stores below 10 partitions", "count": len(small)},
             {"metric": "Ineffective enabled compression", "count": len(ineffective)},
+            {"metric": "Stores with maximum value >400 KiB", "count": len(large)},
             {"metric": "Missing latest push details", "count": len(missing)},
         ],
         [("Metric", lambda r: r["metric"]), ("Count", lambda r: str(r["count"]))],
@@ -170,6 +189,22 @@ def print_report(rows):
                 ("Compressed GiB", lambda r: fmt_gib(r["compressed_bytes"])),
                 ("Savings", lambda r: fmt_pct(r["compression_savings_pct"])),
                 ("Records", lambda r: fmt_int(r["records"])),
+            ],
+        )
+    else:
+        print("No findings.")
+
+    print("\n## Stores with maximum value larger than 400 KiB")
+    if large:
+        table(
+            large,
+            [
+                ("Store", lambda r: f"`{r['name']}`"),
+                ("Version", lambda r: str(r["version"])),
+                ("Partitions", lambda r: str(r["partition_count"])),
+                ("Max value KiB", lambda r: fmt_kib(r["largest_value_bytes"])),
+                ("Records", lambda r: fmt_int(r["records"])),
+                ("Raw GiB", lambda r: fmt_gib(r["raw_bytes"])),
             ],
         )
     else:

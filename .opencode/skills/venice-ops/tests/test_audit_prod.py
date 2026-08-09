@@ -32,7 +32,11 @@ def main():
     assert by_name["zstd-ineffective"]["ineffective_compression"] is True
     assert by_name["plain-zstd-ineffective"]["ineffective_compression"] is True
     assert by_name["exact-thresholds"]["findings"] == []
+    assert by_name["exact-max-value-threshold"]["large_value"] is False
+    assert by_name["exact-max-value-threshold"]["findings"] == []
+    assert by_name["large-value"]["large_value"] is True
     assert by_name["negative-counters"]["compression_savings_pct"] is None
+    assert by_name["negative-counters"]["large_value"] is False
     assert by_name["incomplete-push"]["push_details_missing"] is True
     assert by_name["missing-push-details"]["push_details_missing"] is False
     assert by_name["missing-current-push-details"]["push_details_missing"] is True
@@ -62,15 +66,19 @@ def main():
         "## Slow latest completed pushes (>10 minutes)",
         "## Stores configured with fewer than 10 partitions",
         "## Enabled compression saving less than 20%",
+        "## Stores with maximum value larger than 400 KiB",
         "## Suggestions",
         "## Approval gate",
     ):
         assert heading in report, heading
     assert "slow-small-ineffective" in report
     assert "compression-hurts" in report
+    assert "large-value" in report
+    assert "`large-value` | 2 | 10 | 400.00 | 50 | 0.00" in report
     assert "No changes were made" in report
     assert "--store slow-small-ineffective --partition-count 10" in report
     assert "--store compression-hurts --compression-strategy NO_OP" in report
+    assert "--store large-value" not in report
 
     calls = []
     collect_count = 0
