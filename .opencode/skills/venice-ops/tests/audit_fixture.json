@@ -101,6 +101,36 @@
     }
   },
   {
+    "name": "exact-max-value-threshold",
+    "partitionCount": 10,
+    "currentVersion": 2,
+    "compressionStrategy": "GZIP",
+    "pushDetails": {
+      "jobDurationInMs": 100000,
+      "totalNumberOfRecords": 50,
+      "totalRawValueBytes": 1000,
+      "totalCompressedValueBytes": 500,
+      "valueCompressionStrategy": 1,
+      "largestUncompressedValueSizeBytes": 409600,
+      "overallStatus": [{"status": 1, "timestamp": 3850}]
+    }
+  },
+  {
+    "name": "large-value",
+    "partitionCount": 10,
+    "currentVersion": 2,
+    "compressionStrategy": "GZIP",
+    "pushDetails": {
+      "jobDurationInMs": 100000,
+      "totalNumberOfRecords": 50,
+      "totalRawValueBytes": 1000,
+      "totalCompressedValueBytes": 500,
+      "valueCompressionStrategy": 1,
+      "largestUncompressedValueSizeBytes": 409601,
+      "overallStatus": [{"status": 1, "timestamp": 3875}]
+    }
+  },
+  {
     "name": "negative-counters",
     "partitionCount": 10,
     "currentVersion": 2,
@@ -111,6 +141,7 @@
       "totalRawValueBytes": -1,
       "totalCompressedValueBytes": -1,
       "valueCompressionStrategy": 1,
+      "largestUncompressedValueSizeBytes": -1,
       "overallStatus": [{"status": 1, "timestamp": 3900}]
     }
   },

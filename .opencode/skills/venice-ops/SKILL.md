@@ -320,12 +320,14 @@ It always uses context `use1-data-prod-eks-01-eng-user`; do not edit the script 
 | Slow push               | current version's `jobDurationInMs > 600000`                                                                           | `PushJobDetails` system store   |
 | Under-partitioned       | store-level configured `partitionCount < 10`                                                                           | controller `/store` response    |
 | Ineffective compression | store compression is not `NO_OP`, valid counters exist, and `1 - totalCompressedValueBytes / totalRawValueBytes < 20%` | store config + `PushJobDetails` |
+| Large value             | latest completed push has `largestUncompressedValueSizeBytes > 409600` (400 KiB)                                       | `PushJobDetails`                |
 
 - Audit user stores only; exclude names beginning `venice_system_store_`.
 - `partitionCount` means the store setting for the _next_ pushed version, not a current version's physical partition
   count.
 - Missing/negative push byte counters are `n/a`, not zero; do not make a compression recommendation from them.
 - Negative savings means compression increased size and should be prioritized for a `NO_OP` experiment.
+- Missing/negative maximum-value counters are `n/a`; exactly 400 KiB is not a finding.
 - Use `totalCompressedValueBytes`; strategy-specific counters such as `totalGzipCompressedValueBytes` may be zero even
   when GZIP was used.
 - This workflow evaluates the latest/current completed push only, not currently running pushes.
@@ -338,8 +340,9 @@ Return the generated Markdown report, which includes:
 2. Slow-push table, sorted by duration descending.
 3. Under-partitioned table, sorted by partition count then store.
 4. Ineffective-compression table, worst savings first.
-5. Evidence-based suggestions.
-6. This exact safety state: `No changes were made.`
+5. Large-value table, largest value first, including store, version, partitions, maximum KiB, records, and raw GiB.
+6. Evidence-based suggestions.
+7. This exact safety state: `No changes were made.`
 
 ### Suggestions and approval gate
 
@@ -348,6 +351,7 @@ Return the generated Markdown report, which includes:
   performance without a measured follow-up push.
 - For slow pushes already at 10+ partitions, separate writer time from ingestion/status-polling time using
   `overallStatus` before suggesting more partitions.
+- Large-value findings are informational and do not generate mutation commands.
 - Present the exact proposed store names, old/new values, and commands. Ask for explicit approval of selected rows.
 - After approval, re-read each store immediately before mutation, apply only approved changes with explicit
   `--context use1-data-prod-eks-01-eng-user`, and verify each changed field afterward.
