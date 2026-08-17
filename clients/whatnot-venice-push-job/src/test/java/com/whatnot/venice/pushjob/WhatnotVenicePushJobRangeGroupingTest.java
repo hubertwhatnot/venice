@@ -53,6 +53,10 @@ public class WhatnotVenicePushJobRangeGroupingTest {
     }
   }
 
+  /**
+   * End-to-end through real Spark SQL: multi-day events for two keys become per-(key, day) data rows
+   * with sort_key-ascending items plus one manifest row per key, while null keys/sort keys drop out.
+   */
   @Test
   public void testRangeGroupingProducesDataAndManifestRows() {
     StructType schema = new StructType(

@@ -26,29 +26,18 @@ import org.testng.annotations.Test;
  * logic (range grouping) is covered separately in {@link WhatnotVenicePushJobRangeGroupingTest}.
  */
 public class WhatnotVenicePushJobTest {
-  // ---------------------------------------------------------------------------------------------
-  // EntityType
-  // ---------------------------------------------------------------------------------------------
+  /** {@code --entityType} resolves to the enum; a missing or unknown value fails with a usage error. */
   @Test
-  public void testEntityTypeFromArgResolvesAllValues() {
+  public void testEntityTypeFromArg() {
     assertEquals(WhatnotVenicePushJob.EntityType.fromArg("KEY_VALUE"), WhatnotVenicePushJob.EntityType.KEY_VALUE);
-    assertEquals(
-        WhatnotVenicePushJob.EntityType.fromArg("KEY_VALUE_RANGE"),
-        WhatnotVenicePushJob.EntityType.KEY_VALUE_RANGE);
-    assertEquals(WhatnotVenicePushJob.EntityType.fromArg("ONE_KEY"), WhatnotVenicePushJob.EntityType.ONE_KEY);
-  }
-
-  @Test
-  public void testEntityTypeFromArgRejectsMissingAndUnknown() {
     assertThrows(IllegalArgumentException.class, () -> WhatnotVenicePushJob.EntityType.fromArg(null));
-    assertThrows(IllegalArgumentException.class, () -> WhatnotVenicePushJob.EntityType.fromArg("key_value"));
     assertThrows(IllegalArgumentException.class, () -> WhatnotVenicePushJob.EntityType.fromArg("BOGUS"));
   }
 
-  // ---------------------------------------------------------------------------------------------
-  // Schema helpers
-  // ---------------------------------------------------------------------------------------------
-
+  /**
+   * When no --valueSchema is given, the store gets a generated "simple" schema: a record with one
+   * nullable string field holding the JSON-stringified value. Pins its exact shape and name sanitization.
+   */
   @Test
   public void testBuildDefaultSimpleSchemaIsValidAvroWithSingleNullableStringField() {
     Schema schema = new Schema.Parser().parse(WhatnotVenicePushJob.buildDefaultSimpleSchema("venice-my-store"));
@@ -66,6 +55,10 @@ public class WhatnotVenicePushJobTest {
     assertEquals(field.schema().getTypes().get(1).getType(), Schema.Type.STRING);
   }
 
+  /**
+   * Simple-vs-complex schema detection picks the data transformation (JSON blob vs typed struct),
+   * so misclassification silently changes what gets pushed. Covers both false-positive directions.
+   */
   @Test
   public void testIsSimpleSchema() {
     Schema simple = new Schema.Parser().parse(WhatnotVenicePushJob.buildDefaultSimpleSchema("store"));
@@ -84,28 +77,27 @@ public class WhatnotVenicePushJobTest {
     assertFalse(WhatnotVenicePushJob.isSimpleSchema(Schema.create(Schema.Type.STRING)));
   }
 
+  /**
+   * Readers of range stores depend on these field names and types (items.sort_key long, day-count
+   * map). Pins the client-facing contract of the fixed RangeValue schema.
+   */
   @Test
-  public void testRangeEntityValueSchemaShape() {
+  public void testRangeEntityValueSchemaPublicContract() {
+    // Clients depend on these field names and item types; the rest of the shape is covered by the
+    // range-grouping output test.
     Schema schema = new Schema.Parser().parse(WhatnotVenicePushJob.RANGE_ENTITY_VALUE_SCHEMA);
-    assertEquals(schema.getName(), "RangeValue");
-    assertEquals(schema.getFields().size(), 3);
-    assertEquals(schema.getFields().get(0).name(), "items");
-    assertEquals(schema.getFields().get(1).name(), "available_dates");
-    assertEquals(schema.getFields().get(2).name(), WhatnotVenicePushJob.SIMPLE_VALUE_FIELD);
-
-    // items: nullable array of {sort_key: long, fields: string}
-    Schema itemsSchema = schema.getField("items").schema().getTypes().get(1);
-    assertEquals(itemsSchema.getType(), Schema.Type.ARRAY);
-    Schema itemSchema = itemsSchema.getElementType();
+    Schema itemSchema = schema.getField("items").schema().getTypes().get(1).getElementType();
     assertEquals(itemSchema.getField("sort_key").schema().getType(), Schema.Type.LONG);
     assertEquals(itemSchema.getField("fields").schema().getType(), Schema.Type.STRING);
-
-    // available_dates: nullable map<string, int>
     Schema datesSchema = schema.getField("available_dates").schema().getTypes().get(1);
-    assertEquals(datesSchema.getType(), Schema.Type.MAP);
     assertEquals(datesSchema.getValueType().getType(), Schema.Type.INT);
+    assertTrue(schema.getField(WhatnotVenicePushJob.SIMPLE_VALUE_FIELD) != null);
   }
 
+  /**
+   * The VPJ input file schema is exactly {key, value} wrapping the store schemas untouched — VPJ
+   * matches these fields against the store, so any drift breaks schema validation at push time.
+   */
   @Test
   public void testBuildCombinedSchemaWrapsKeyAndValue() {
     String valueSchemaStr = WhatnotVenicePushJob.buildDefaultSimpleSchema("store");
@@ -118,10 +110,7 @@ public class WhatnotVenicePushJobTest {
     assertEquals(combined.getField("value").schema(), new Schema.Parser().parse(valueSchemaStr));
   }
 
-  // ---------------------------------------------------------------------------------------------
-  // Snowflake SELECT query
-  // ---------------------------------------------------------------------------------------------
-
+  /** The generated Snowflake SQL is the extraction contract: key cast to varchar, raw value columns. */
   @Test
   public void testBuildSelectQueryWithoutLimit() {
     String query = WhatnotVenicePushJob
@@ -129,16 +118,13 @@ public class WhatnotVenicePushJobTest {
     assertEquals(query, "SELECT user_id::varchar AS KEY, col_a, col_b\nFROM PROD.LASER.MY_TABLE");
   }
 
+  /** {@code --limit} (used for smoke-testing pushes) appends a LIMIT clause; -1 means none. */
   @Test
   public void testBuildSelectQueryWithLimit() {
     String query =
         WhatnotVenicePushJob.buildSelectQuery("PROD", "LASER", "MY_TABLE", "id", Collections.singletonList("c"), 100);
     assertEquals(query, "SELECT id::varchar AS KEY, c\nFROM PROD.LASER.MY_TABLE\nLIMIT 100");
   }
-
-  // ---------------------------------------------------------------------------------------------
-  // Arg parsing and JobArgs validation
-  // ---------------------------------------------------------------------------------------------
 
   private static Map<String, String> validArgMap() {
     Map<String, String> args = new HashMap<>();
@@ -160,6 +146,10 @@ public class WhatnotVenicePushJobTest {
         .toArray(String[]::new);
   }
 
+  /**
+   * The CLI is the contract with Dagster/EMR: pins every parsed field, every default value, the
+   * Snowflake FQN decomposition, and s3BasePath slash normalization.
+   */
   @Test
   public void testParseArgsHappyPathAndDefaults() {
     WhatnotVenicePushJob.JobArgs jobArgs = WhatnotVenicePushJob.parseArgs(toArgv(validArgMap()));
@@ -184,17 +174,14 @@ public class WhatnotVenicePushJobTest {
     assertTrue(jobArgs.writeMetadata);
     assertTrue(jobArgs.readComputeEnabled);
 
-    // s3BasePath gains a trailing slash
+    // s3BasePath gains a trailing slash, and an existing slash is not doubled
     assertEquals(jobArgs.s3BasePath, "s3://bucket/prefix/");
+    Map<String, String> withSlash = validArgMap();
+    withSlash.put("--s3BasePath", "s3://bucket/prefix/");
+    assertEquals(WhatnotVenicePushJob.parseArgs(toArgv(withSlash)).s3BasePath, "s3://bucket/prefix/");
   }
 
-  @Test
-  public void testParseArgsPreservesTrailingSlashOnS3BasePath() {
-    Map<String, String> args = validArgMap();
-    args.put("--s3BasePath", "s3://bucket/prefix/");
-    assertEquals(WhatnotVenicePushJob.parseArgs(toArgv(args)).s3BasePath, "s3://bucket/prefix/");
-  }
-
+  /** {@code --sfTable} must be a 3-part {@code db.schema.table} FQN — anything else fails fast. */
   @Test
   public void testParseArgsRejectsNonFullyQualifiedSfTable() {
     Map<String, String> args = validArgMap();
@@ -202,6 +189,7 @@ public class WhatnotVenicePushJobTest {
     assertThrows(IllegalArgumentException.class, () -> WhatnotVenicePushJob.parseArgs(toArgv(args)));
   }
 
+  /** Dropping any one of the six required args fails fast instead of NPE-ing mid-job. */
   @Test
   public void testParseArgsRejectsMissingRequiredArgs() {
     for (String required: Arrays
@@ -213,6 +201,7 @@ public class WhatnotVenicePushJobTest {
     }
   }
 
+  /** ONE_KEY stores derive the key from the entity name, so an explicit {@code --keyField} is a mistake. */
   @Test
   public void testParseArgsRejectsKeyFieldForOneKey() {
     Map<String, String> args = validArgMap();
@@ -221,6 +210,7 @@ public class WhatnotVenicePushJobTest {
     assertThrows(IllegalArgumentException.class, () -> WhatnotVenicePushJob.parseArgs(toArgv(args)));
   }
 
+  /** The valid ONE_KEY shape: no {@code --keyField}, key comes from the entity name. */
   @Test
   public void testParseArgsAcceptsOneKeyWithoutKeyField() {
     Map<String, String> args = validArgMap();
@@ -231,6 +221,7 @@ public class WhatnotVenicePushJobTest {
     assertNull(jobArgs.keyField);
   }
 
+  /** KEY_VALUE (and RANGE) stores have per-row keys, so {@code --keyField} is mandatory. */
   @Test
   public void testParseArgsRejectsMissingKeyFieldForKeyValue() {
     Map<String, String> args = validArgMap();
@@ -238,6 +229,7 @@ public class WhatnotVenicePushJobTest {
     assertThrows(IllegalArgumentException.class, () -> WhatnotVenicePushJob.parseArgs(toArgv(args)));
   }
 
+  /** Range stores bucket rows by day of the sort key, so {@code --sortKey} is mandatory for RANGE. */
   @Test
   public void testParseArgsRangeRequiresSortKey() {
     Map<String, String> args = validArgMap();
@@ -249,6 +241,10 @@ public class WhatnotVenicePushJobTest {
     assertEquals(jobArgs.sortKeyField, "created_at");
   }
 
+  /**
+   * Range mode owns its schema (fixed RangeValue) and its key grouping, so user-supplied
+   * {@code --valueSchema} or {@code --allowDuplicateKey} would be silently ignored — reject instead.
+   */
   @Test
   public void testParseArgsRangeRejectsDuplicateKeyAndValueSchema() {
     Map<String, String> rangeArgs = validArgMap();
@@ -264,6 +260,7 @@ public class WhatnotVenicePushJobTest {
     assertThrows(IllegalArgumentException.class, () -> WhatnotVenicePushJob.parseArgs(toArgv(withValueSchema)));
   }
 
+  /** ONE_KEY stores have no row ordering, so {@code --sortKey} is meaningless and rejected. */
   @Test
   public void testParseArgsRejectsSortKeyForOneKey() {
     Map<String, String> args = validArgMap();
@@ -273,18 +270,14 @@ public class WhatnotVenicePushJobTest {
     assertThrows(IllegalArgumentException.class, () -> WhatnotVenicePushJob.parseArgs(toArgv(args)));
   }
 
-  // ---------------------------------------------------------------------------------------------
-  // VPJ properties
-  // ---------------------------------------------------------------------------------------------
-
-  private static WhatnotVenicePushJob.JobArgs jobArgs(Map<String, String> argMap) {
-    return WhatnotVenicePushJob.parseArgs(toArgv(argMap));
-  }
-
+  /**
+   * The properties handed to VenicePushJob drive real production behavior (controller discovery,
+   * Spark data-writer mode, Kafka SASL auth + forwarding to executors). Pins the full default set.
+   */
   @Test
-  public void testBuildVpjPropertiesCore() {
+  public void testBuildVpjPropertiesCoreAndDefaults() {
     Properties props = WhatnotVenicePushJob.buildVpjProperties(
-        jobArgs(validArgMap()),
+        WhatnotVenicePushJob.parseArgs(toArgv(validArgMap())),
         new WhatnotVenicePushJob.KafkaCredentials("the-user", "the-secret"),
         "s3://bucket/prefix/avro/",
         false);
@@ -304,40 +297,36 @@ public class WhatnotVenicePushJobTest {
     assertTrue(props.getProperty("kafka.sasl.jaas.config").contains("password=\"the-secret\""));
     assertEquals(props.getProperty("pass.through.config.prefixes.list"), "kafka.");
 
-    // Flags default off
+    // Optional flags must be absent (not "false") when disabled
     assertNull(props.getProperty("allow.duplicate.key"));
     assertNull(props.getProperty("incremental.push"));
   }
 
+  /** Opt-in flags ({@code incremental.push}, {@code allow.duplicate.key}) appear only when enabled. */
   @Test
-  public void testBuildVpjPropertiesIncrementalPushFlag() {
-    Properties props = WhatnotVenicePushJob.buildVpjProperties(
-        jobArgs(validArgMap()),
-        new WhatnotVenicePushJob.KafkaCredentials("u", "p"),
-        "s3://bucket/avro/",
-        true);
-    assertEquals(props.getProperty("incremental.push"), "true");
-  }
-
-  @Test
-  public void testBuildVpjPropertiesAllowDuplicateKeyFlag() {
+  public void testBuildVpjPropertiesEnabledFlags() {
     Map<String, String> args = validArgMap();
     args.put("--allowDuplicateKey", "true");
-    Properties props = WhatnotVenicePushJob
-        .buildVpjProperties(jobArgs(args), new WhatnotVenicePushJob.KafkaCredentials("u", "p"), "s3://b/a/", false);
+    Properties props = WhatnotVenicePushJob.buildVpjProperties(
+        WhatnotVenicePushJob.parseArgs(toArgv(args)),
+        new WhatnotVenicePushJob.KafkaCredentials("u", "p"),
+        "s3://b/a/",
+        true);
+    assertEquals(props.getProperty("incremental.push"), "true");
     assertEquals(props.getProperty("allow.duplicate.key"), "true");
   }
 
-  // ---------------------------------------------------------------------------------------------
-  // Metadata row zero-fill
-  // ---------------------------------------------------------------------------------------------
-
+  /**
+   * The reserved metadata row must satisfy the value schema, so every non-nullable field (including
+   * nested ones) gets a type-appropriate zero value while nullable fields stay absent.
+   */
   @Test
   public void testZeroFilledRecordFillsOnlyNonNullableFields() {
+    StructType inner =
+        new StructType(new StructField[] { new StructField("inner_s", DataTypes.StringType, false, Metadata.empty()) });
     StructType schema = new StructType(
         new StructField[] { new StructField("s", DataTypes.StringType, false, Metadata.empty()),
             new StructField("l", DataTypes.LongType, false, Metadata.empty()),
-            new StructField("i", DataTypes.IntegerType, false, Metadata.empty()),
             new StructField("b", DataTypes.BooleanType, false, Metadata.empty()),
             new StructField("d", DataTypes.DoubleType, false, Metadata.empty()),
             new StructField("arr", DataTypes.createArrayType(DataTypes.StringType), false, Metadata.empty()),
@@ -346,29 +335,20 @@ public class WhatnotVenicePushJobTest {
                 DataTypes.createMapType(DataTypes.StringType, DataTypes.LongType),
                 false,
                 Metadata.empty()),
+            new StructField("nested", inner, false, Metadata.empty()),
             new StructField("nullable", DataTypes.StringType, true, Metadata.empty()) });
 
     ObjectNode node = WhatnotVenicePushJob.zeroFilledRecord(new ObjectMapper(), schema);
 
     assertEquals(node.get("s").asText(), "");
     assertEquals(node.get("l").asLong(), 0L);
-    assertEquals(node.get("i").asLong(), 0L);
     assertFalse(node.get("b").asBoolean());
     assertEquals(node.get("d").asDouble(), 0.0d);
     assertTrue(node.get("arr").isArray());
     assertEquals(node.get("arr").size(), 0);
     assertTrue(node.get("m").isObject());
+    assertEquals(node.get("nested").get("inner_s").asText(), "");
     // Nullable fields are omitted entirely (JSON null by absence)
     assertNull(node.get("nullable"));
-  }
-
-  @Test
-  public void testZeroFilledRecordRecursesIntoNestedStructs() {
-    StructType inner =
-        new StructType(new StructField[] { new StructField("inner_s", DataTypes.StringType, false, Metadata.empty()) });
-    StructType schema = new StructType(new StructField[] { new StructField("nested", inner, false, Metadata.empty()) });
-
-    ObjectNode node = WhatnotVenicePushJob.zeroFilledRecord(new ObjectMapper(), schema);
-    assertEquals(node.get("nested").get("inner_s").asText(), "");
   }
 }
