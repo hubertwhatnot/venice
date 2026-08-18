@@ -64,6 +64,7 @@ jobs:
      :clients:venice-producer:diffCoverage
      :clients:venice-client:diffCoverage
      :clients:venice-push-job:diffCoverage
+     :clients:whatnot-venice-push-job:test
      :clients:venice-thin-client:diffCoverage 
      --continue
 

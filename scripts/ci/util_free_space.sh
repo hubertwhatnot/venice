@@ -87,8 +87,6 @@ sudo rm -rf /opt/hostedtoolcache/CodeQL || :
 sudo rm -rf /opt/hostedtoolcache/go || :
 # 489MB
 sudo rm -rf /opt/hostedtoolcache/PyPy || :
-# 376MB
-sudo rm -rf /opt/hostedtoolcache/node || :
 # Remove Web browser packages
 sudo apt purge -y \
   firefox \
@@ -97,5 +95,4 @@ sudo apt purge -y \
 
 echo "Disk usage after background cleanup:"
 df -h
-
 
