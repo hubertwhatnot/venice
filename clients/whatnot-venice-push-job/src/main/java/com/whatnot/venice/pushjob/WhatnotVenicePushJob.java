@@ -892,7 +892,7 @@ public class WhatnotVenicePushJob {
     return combined;
   }
 
-  private static Properties buildVpjProperties(
+  static Properties buildVpjProperties(
       JobArgs jobArgs,
       KafkaCredentials kafkaCreds,
       String avroPath,

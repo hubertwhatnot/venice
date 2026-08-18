@@ -29,6 +29,12 @@ dependencies {
     exclude group: 'org.apache.avro'
     exclude group: 'org.apache.logging.log4j'
   }
+
+  // Spark on the test classpath: compileOnly (EMR-provided) deps don't extend to tests.
+  testImplementation (libraries.apacheSparkSql) {
+    exclude group: 'org.apache.avro'
+    exclude group: 'org.apache.logging.log4j'
+  }
 }
 
 jar {
