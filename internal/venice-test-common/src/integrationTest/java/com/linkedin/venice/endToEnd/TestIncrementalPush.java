@@ -10,6 +10,7 @@ import static com.linkedin.venice.utils.TestWriteUtils.writeSimpleAvroFileWithSt
 import static com.linkedin.venice.utils.TestWriteUtils.writeSimpleAvroFileWithStringToPartialUpdateOpRecordSchema;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.DATA_WRITER_COMPUTE_JOB_CLASS;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.DEFAULT_KEY_FIELD_PROP;
+import static com.linkedin.venice.vpj.VenicePushJobConstants.DELETE_FIELD_PROP;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.ENABLE_WRITE_COMPUTE;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.INCREMENTAL_PUSH;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.INCREMENTAL_PUSH_WRITE_QUOTA_RECORDS_PER_SECOND;
@@ -434,6 +435,111 @@ public class TestIncrementalPush extends AbstractMultiRegionTest {
               assertNotNull(value, "Key " + key + " should not be missing!");
               assertEquals(value.get("firstName").toString(), "first_name_" + key);
               assertEquals(value.get("lastName").toString(), "last_name_" + key);
+            }
+          } catch (Exception e) {
+            throw new VeniceException(e);
+          }
+        });
+      }
+    }
+  }
+
+  /**
+   * End-to-end coverage for {@code delete.field}, the explicit tombstone marker: rows with
+   * deleted=true are applied as DELETEs and rows with deleted=false as PUTs, whether the key
+   * exists in the base version (update) or not (insert), with a plain non-nullable value schema.
+   * Unlike the null-value convention, this needs no unions and no {@code source.etl}, so it works
+   * for any store value schema.
+   */
+  @Test(timeOut = TEST_TIMEOUT_MS, dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testIncrementalPushWithDeleteFieldMarker(boolean useNativeInputFormat) throws IOException {
+    final String storeName = Utils.getUniqueString("inc_push_delete_field");
+    String parentControllerUrl = getParentControllerUrl();
+    int baseKeys = 100;
+    int firstDeletedKey = 51;
+    // Keys beyond the base version are brand-new inserts arriving through the incremental push
+    int totalIncKeys = 120;
+
+    // Full push input: plain key/value records, base keys only
+    File fullPushInputDir = getTempDataDirectory();
+    Schema recordSchema = writeSimpleAvroFileWithStringToNameRecordV1Schema(fullPushInputDir, baseKeys);
+    String keySchemaStr = recordSchema.getField(DEFAULT_KEY_FIELD_PROP).schema().toString();
+
+    // Incremental push input: keys 1-50 updated, 51-100 tombstoned, 101-120 inserted
+    File incPushInputDir = getTempDataDirectory();
+    TestWriteUtils.writeSimpleAvroFileWithDeleteMarker(
+        incPushInputDir,
+        "delete_marker_inc_push.avro",
+        "updated_name_",
+        totalIncKeys,
+        firstDeletedKey,
+        baseKeys);
+
+    try (ControllerClient parentControllerClient = new ControllerClient(CLUSTER_NAME, parentControllerUrl)) {
+      assertCommand(
+          parentControllerClient
+              .createNewStore(storeName, "test_owner", keySchemaStr, NAME_RECORD_V1_SCHEMA.toString()));
+      UpdateStoreQueryParams updateStoreParams =
+          new UpdateStoreQueryParams().setStorageQuotaInByte(Store.UNLIMITED_STORAGE_QUOTA)
+              .setCompressionStrategy(CompressionStrategy.NO_OP)
+              .setActiveActiveReplicationEnabled(true)
+              .setIncrementalPushEnabled(true)
+              .setHybridRewindSeconds(10L)
+              .setHybridOffsetLagThreshold(2L);
+      ControllerResponse updateStoreResponse =
+          parentControllerClient.retryableRequest(5, c -> c.updateStore(storeName, updateStoreParams));
+      assertFalse(updateStoreResponse.isError(), "Update store got error: " + updateStoreResponse.getError());
+
+      // Full push to create the base hybrid version
+      Properties fullPushProps = IntegrationTestPushUtils
+          .defaultVPJProps(multiRegionMultiClusterWrapper, "file://" + fullPushInputDir.getAbsolutePath(), storeName);
+      String childControllerUrl = childDatacenters.get(0).getRandomController().getControllerUrl();
+      try (ControllerClient childControllerClient = new ControllerClient(CLUSTER_NAME, childControllerUrl)) {
+        IntegrationTestPushUtils.runVPJ(fullPushProps, 1, childControllerClient);
+      }
+      VeniceClusterWrapper veniceClusterWrapper = childDatacenters.get(0).getClusters().get(CLUSTER_NAME);
+      veniceClusterWrapper.waitVersion(storeName, 1);
+
+      try (AvroGenericStoreClient<Object, Object> storeReader = ClientFactory.getAndStartGenericAvroClient(
+          ClientConfig.defaultGenericClientConfig(storeName).setVeniceURL(veniceClusterWrapper.getRandomRouterURL()))) {
+        TestUtils.waitForNonDeterministicAssertion(30, TimeUnit.SECONDS, true, () -> {
+          try {
+            for (int i = 1; i <= baseKeys; i++) {
+              GenericRecord value = readValue(storeReader, String.valueOf(i));
+              assertNotNull(value, "Key " + i + " should not be missing after the full push!");
+              assertEquals(value.get("firstName").toString(), "first_name_" + i);
+            }
+          } catch (Exception e) {
+            throw new VeniceException(e);
+          }
+        });
+
+        // Incremental push with the explicit delete marker
+        Properties incPushProps = IntegrationTestPushUtils
+            .defaultVPJProps(multiRegionMultiClusterWrapper, "file://" + incPushInputDir.getAbsolutePath(), storeName);
+        incPushProps.put(INCREMENTAL_PUSH, true);
+        incPushProps.put(DELETE_FIELD_PROP, "deleted");
+        incPushProps.setProperty(DATA_WRITER_COMPUTE_JOB_CLASS, DataWriterSparkJob.class.getCanonicalName());
+        incPushProps.setProperty(SPARK_NATIVE_INPUT_FORMAT_ENABLED, String.valueOf(useNativeInputFormat));
+        try (ControllerClient childControllerClient = new ControllerClient(CLUSTER_NAME, childControllerUrl)) {
+          IntegrationTestPushUtils.runVPJ(incPushProps, 1, childControllerClient);
+        }
+
+        // Updated and inserted keys must carry new values, tombstoned keys must be deleted
+        TestUtils.waitForNonDeterministicAssertion(30, TimeUnit.SECONDS, true, () -> {
+          try {
+            for (int i = 1; i < firstDeletedKey; i++) {
+              GenericRecord value = readValue(storeReader, String.valueOf(i));
+              assertNotNull(value, "Key " + i + " should not be missing after the incremental push!");
+              assertEquals(value.get("firstName").toString(), "updated_name_" + i);
+            }
+            for (int i = firstDeletedKey; i <= baseKeys; i++) {
+              Assert.assertNull(readValue(storeReader, String.valueOf(i)), "Key " + i + " should have been deleted!");
+            }
+            for (int i = baseKeys + 1; i <= totalIncKeys; i++) {
+              GenericRecord value = readValue(storeReader, String.valueOf(i));
+              assertNotNull(value, "Key " + i + " should have been inserted by the incremental push!");
+              assertEquals(value.get("firstName").toString(), "updated_name_" + i);
             }
           } catch (Exception e) {
             throw new VeniceException(e);

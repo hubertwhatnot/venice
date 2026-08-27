@@ -15,6 +15,7 @@ import static com.linkedin.venice.vpj.VenicePushJobConstants.DEFAULT_KEY_FIELD_P
 import static com.linkedin.venice.vpj.VenicePushJobConstants.DEFAULT_RMD_FIELD_PROP;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.DEFAULT_VALUE_FIELD_PROP;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.DEFER_VERSION_SWAP;
+import static com.linkedin.venice.vpj.VenicePushJobConstants.DELETE_FIELD_PROP;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.INCREMENTAL_PUSH;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.INPUT_PATH_PROP;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.KAFKA_INPUT_MAX_RECORDS_PER_MAPPER;
@@ -932,6 +933,46 @@ public class VenicePushJobTest {
       PushJobSetting pushJobSetting = vpj.getPushJobSetting();
       assertNotNull(pushJobSetting);
       assertFalse(pushJobSetting.d2Routing);
+    }
+  }
+
+  /** DELETE messages target the real-time topic, which only exists for incremental pushes. */
+  @Test(expectedExceptions = VeniceException.class, expectedExceptionsMessageRegExp = ".*only supported for incremental push.*")
+  public void testDeleteFieldRequiresIncrementalPush() {
+    Properties props = getVpjRequiredProperties();
+    props.put(DELETE_FIELD_PROP, "deleted");
+    props.put(DATA_WRITER_COMPUTE_JOB_CLASS, "com.linkedin.venice.spark.datawriter.jobs.DataWriterSparkJob");
+    new VenicePushJob(PUSH_JOB_ID, props);
+  }
+
+  /** The MapReduce shuffle cannot represent the null value bytes tombstones ride on. */
+  @Test(expectedExceptions = VeniceException.class, expectedExceptionsMessageRegExp = ".*only supported in Spark.*")
+  public void testDeleteFieldRequiresSparkDataWriter() {
+    Properties props = getVpjRequiredProperties();
+    props.put(DELETE_FIELD_PROP, "deleted");
+    props.put(INCREMENTAL_PUSH, true);
+    // Default data writer compute job class is the MapReduce implementation
+    new VenicePushJob(PUSH_JOB_ID, props);
+  }
+
+  /** The single config: setting delete.field on an incremental Spark push enables the feature. */
+  @Test
+  public void testDeleteFieldAcceptedForIncrementalSparkPush() {
+    Properties props = getVpjRequiredProperties();
+    props.put(DELETE_FIELD_PROP, "deleted");
+    props.put(INCREMENTAL_PUSH, true);
+    props.put(DATA_WRITER_COMPUTE_JOB_CLASS, "com.linkedin.venice.spark.datawriter.jobs.DataWriterSparkJob");
+    try (VenicePushJob vpj = new VenicePushJob(PUSH_JOB_ID, props)) {
+      assertEquals(vpj.getPushJobSetting().deleteField, "deleted");
+    }
+  }
+
+  /** Unset delete.field means stock VPJ behavior, byte for byte. */
+  @Test
+  public void testDeleteFieldDefaultsToEmpty() {
+    Properties props = getVpjRequiredProperties();
+    try (VenicePushJob vpj = new VenicePushJob(PUSH_JOB_ID, props)) {
+      assertEquals(vpj.getPushJobSetting().deleteField, "");
     }
   }
 

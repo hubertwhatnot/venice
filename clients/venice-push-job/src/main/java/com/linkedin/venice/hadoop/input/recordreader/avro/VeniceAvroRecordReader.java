@@ -1,6 +1,7 @@
 package com.linkedin.venice.hadoop.input.recordreader.avro;
 
 import static com.linkedin.venice.vpj.VenicePushJobConstants.DEFAULT_EXTENDED_SCHEMA_VALIDITY_CHECK_ENABLED;
+import static com.linkedin.venice.vpj.VenicePushJobConstants.DELETE_FIELD_PROP;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.ETL_VALUE_SCHEMA_TRANSFORMATION;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.EXTENDED_SCHEMA_VALIDITY_CHECK_ENABLED;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.GENERATE_PARTIAL_UPDATE_RECORD_FROM_INPUT;
@@ -40,6 +41,25 @@ public class VeniceAvroRecordReader extends AbstractAvroRecordReader<AvroWrapper
     super(dataSchema, keyFieldStr, valueFieldStr, rmdFieldStr, etlValueSchemaTransformation, updateSchema);
   }
 
+  /** Variant with an explicit DELETE tombstone marker field; see {@link AbstractAvroRecordReader}. */
+  public VeniceAvroRecordReader(
+      Schema dataSchema,
+      String keyFieldStr,
+      String valueFieldStr,
+      String rmdFieldStr,
+      String deleteFieldStr,
+      ETLValueSchemaTransformation etlValueSchemaTransformation,
+      Schema updateSchema) {
+    super(
+        dataSchema,
+        keyFieldStr,
+        valueFieldStr,
+        rmdFieldStr,
+        deleteFieldStr,
+        etlValueSchemaTransformation,
+        updateSchema);
+  }
+
   public static VeniceAvroRecordReader fromProps(VeniceProperties props) {
     Schema dataSchema = AvroSchemaParseUtils.parseSchemaFromJSON(
         props.getString(SCHEMA_STRING_PROP),
@@ -48,6 +68,7 @@ public class VeniceAvroRecordReader extends AbstractAvroRecordReader<AvroWrapper
     String keyFieldStr = props.getString(KEY_FIELD_PROP);
     String valueFieldStr = props.getString(VALUE_FIELD_PROP);
     String rmdFieldStr = props.getOrDefault(RMD_FIELD_PROP, "");
+    String deleteFieldStr = props.getOrDefault(DELETE_FIELD_PROP, "");
 
     ETLValueSchemaTransformation etlValueSchemaTransformation = ETLValueSchemaTransformation
         .valueOf(props.getString(ETL_VALUE_SCHEMA_TRANSFORMATION, ETLValueSchemaTransformation.NONE.name()));
@@ -64,6 +85,7 @@ public class VeniceAvroRecordReader extends AbstractAvroRecordReader<AvroWrapper
         keyFieldStr,
         valueFieldStr,
         rmdFieldStr,
+        deleteFieldStr,
         etlValueSchemaTransformation,
         updateSchema);
   }

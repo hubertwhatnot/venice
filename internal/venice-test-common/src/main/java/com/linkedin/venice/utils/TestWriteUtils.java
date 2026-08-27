@@ -1045,6 +1045,41 @@ public class TestWriteUtils {
     });
   }
 
+  /**
+   * Write an Avro file with the explicit delete-marker layout: {key: string, value: NameRecordV1
+   * (non-nullable), deleted: boolean}. Keys in {@code [1, totalKeys]}: keys inside
+   * {@code [firstDeletedKey, lastDeletedKey]} are tombstones ({@code deleted = true}) carrying a
+   * dummy value that the reader must never deserialize; every other key is an upsert with
+   * {@code firstName = valuePrefix + key}. No unions anywhere: this is the input shape for
+   * {@code delete.field}.
+   */
+  public static Schema writeSimpleAvroFileWithDeleteMarker(
+      File parentDir,
+      String fileName,
+      String valuePrefix,
+      int totalKeys,
+      int firstDeletedKey,
+      int lastDeletedKey) throws IOException {
+    Schema schema = new PushInputSchemaBuilder().setKeySchema(STRING_SCHEMA)
+        .setValueSchema(NAME_RECORD_V1_SCHEMA)
+        .setFieldSchema("deleted", Schema.create(Schema.Type.BOOLEAN))
+        .build();
+    return writeAvroFile(parentDir, fileName, schema, (recordSchema, writer) -> {
+      for (int i = 1; i <= totalKeys; ++i) {
+        boolean deleted = i >= firstDeletedKey && i <= lastDeletedKey;
+        GenericRecord value = new GenericData.Record(NAME_RECORD_V1_SCHEMA);
+        value.put("firstName", deleted ? "tombstone-dummy" : valuePrefix + i);
+        value.put("lastName", "last_name_" + i);
+
+        GenericRecord record = new GenericData.Record(recordSchema);
+        record.put(DEFAULT_KEY_FIELD_PROP, String.valueOf(i));
+        record.put(DEFAULT_VALUE_FIELD_PROP, value);
+        record.put("deleted", deleted);
+        writer.append(record);
+      }
+    });
+  }
+
   public static Schema writeETLFileWithUserSchemaAndNullDefaultValue(File parentDir) throws IOException {
     String fileName = "simple_etl_user_with_default.avro";
     Schema schema = getETLFileSchemaWithNullDefaultValue(ETL_KEY_SCHEMA, ETL_VALUE_SCHEMA);

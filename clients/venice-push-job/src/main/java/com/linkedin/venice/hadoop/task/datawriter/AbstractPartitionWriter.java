@@ -8,6 +8,7 @@ import static com.linkedin.venice.guid.GuidUtils.DEFAULT_GUID_GENERATOR_IMPLEMEN
 import static com.linkedin.venice.vpj.VenicePushJobConstants.ALLOW_DUPLICATE_KEY;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.COMPRESSION_STRATEGY;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.DEFAULT_IS_DUPLICATED_KEY_ALLOWED;
+import static com.linkedin.venice.vpj.VenicePushJobConstants.DELETE_FIELD_PROP;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.DERIVED_SCHEMA_ID_PROP;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.ENABLE_WRITE_COMPUTE;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.INCREMENTAL_PUSH;
@@ -175,6 +176,23 @@ public abstract class AbstractPartitionWriter extends AbstractDataWriterTask imp
       this(keyBytes, valueBytes, valueSchemaId, -1, null, callback, enableWriteCompute, derivedValueSchemaId);
     }
 
+    /**
+     * A DELETE tombstone without replication metadata, used for input-sourced deletes on incremental
+     * pushes when {@link com.linkedin.venice.vpj.VenicePushJobConstants#DELETE_FIELD_PROP} is
+     * configured.
+     */
+    public static VeniceWriterMessage delete(byte[] keyBytes, PubSubProducerCallback callback) {
+      return new VeniceWriterMessage(keyBytes, callback);
+    }
+
+    private VeniceWriterMessage(byte[] keyBytes, PubSubProducerCallback callback) {
+      this.keyBytes = keyBytes;
+      this.valueBytes = null;
+      this.valueSchemaId = -1;
+      this.rmdVersionId = -1;
+      this.consumer = writer -> writer.delete(keyBytes, callback);
+    }
+
     public VeniceWriterMessage(
         byte[] keyBytes,
         byte[] valueBytes,
@@ -278,6 +296,7 @@ public abstract class AbstractPartitionWriter extends AbstractDataWriterTask imp
   private boolean hasDuplicateKeyWithDistinctValue = false;
   private boolean hasRecordTooLargeFailure = false;
   private boolean isDuplicateKeyAllowed = DEFAULT_IS_DUPLICATED_KEY_ALLOWED;
+  private boolean inputDeletesEnabled = false;
   private HDFSSchemaSource schemaSource;
   private Map<Integer, Schema> valueSchemaMap;
   private Map<Integer, RecordDeserializer<GenericRecord>> valueDeserializerCache;
@@ -380,10 +399,17 @@ public abstract class AbstractPartitionWriter extends AbstractDataWriterTask imp
     byte[] rmdBytes = valueRecord.getRmd();
     ByteBuffer rmd = (rmdBytes == null || rmdBytes.length == 0) ? null : ByteBuffer.wrap(rmdBytes);
 
-    // Drop the record entirely if both value and RMD are null since it doesn't carry any information.
-    // This can happen when the input is from Kafka and the record is a tombstone (null value) without replication
-    // metadata.
+    // A record with null value and no RMD is either a DELETE tombstone from the input (when
+    // DELETE_FIELD_PROP is configured on an incremental push), or carries no information and is
+    // dropped. The latter can happen when the input is from Kafka and the record is a tombstone (null
+    // value) without replication metadata.
     if (valueBytes == null && rmd == null) {
+      if (inputDeletesEnabled) {
+        // The duplicate key printer is skipped since it dereferences the value. Duplicate keys among
+        // deletes (or a delete and a put for the same key) are not distinguishable without a value, so
+        // the input is expected to be de-duplicated upstream.
+        return VeniceWriterMessage.delete(keyBytes, getCallback());
+      }
       return null;
     }
 
@@ -780,6 +806,7 @@ public abstract class AbstractPartitionWriter extends AbstractDataWriterTask imp
     }
     this.props = resolvedProps;
     this.isDuplicateKeyAllowed = props.getBoolean(ALLOW_DUPLICATE_KEY, false);
+    this.inputDeletesEnabled = !props.getString(DELETE_FIELD_PROP, "").isEmpty();
     this.valueSchemaId = props.getInt(VALUE_SCHEMA_ID_PROP);
     this.derivedValueSchemaId = (props.containsKey(DERIVED_SCHEMA_ID_PROP)) ? props.getInt(DERIVED_SCHEMA_ID_PROP) : -1;
     this.enableWriteCompute = (props.containsKey(ENABLE_WRITE_COMPUTE)) && props.getBoolean(ENABLE_WRITE_COMPUTE);

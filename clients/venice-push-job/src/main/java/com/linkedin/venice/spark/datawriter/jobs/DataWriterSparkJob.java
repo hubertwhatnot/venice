@@ -3,6 +3,7 @@ package com.linkedin.venice.spark.datawriter.jobs;
 import static com.linkedin.venice.ConfigKeys.PUBSUB_BROKER_ADDRESS;
 import static com.linkedin.venice.ConfigKeys.PUBSUB_SECURITY_PROTOCOL;
 import static com.linkedin.venice.spark.SparkConstants.DEFAULT_SCHEMA;
+import static com.linkedin.venice.vpj.VenicePushJobConstants.DELETE_FIELD_PROP;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.ETL_VALUE_SCHEMA_TRANSFORMATION;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.FILE_KEY_SCHEMA;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.FILE_VALUE_SCHEMA;
@@ -83,6 +84,9 @@ public class DataWriterSparkJob extends AbstractDataWriterSparkJob {
     if (pushJobSetting.rmdField != null && !pushJobSetting.rmdField.isEmpty()) {
       setInputConf(sparkSession, dataFrameReader, RMD_FIELD_PROP, pushJobSetting.rmdField);
     }
+    if (pushJobSetting.deleteField != null && !pushJobSetting.deleteField.isEmpty()) {
+      setInputConf(sparkSession, dataFrameReader, DELETE_FIELD_PROP, pushJobSetting.deleteField);
+    }
     if (pushJobSetting.etlValueSchemaTransformation != null) {
       setInputConf(
           sparkSession,
@@ -121,6 +125,7 @@ public class DataWriterSparkJob extends AbstractDataWriterSparkJob {
           pushJobSetting.keyField,
           pushJobSetting.valueField,
           pushJobSetting.rmdField,
+          pushJobSetting.deleteField,
           pushJobSetting.etlValueSchemaTransformation,
           updateSchema);
 

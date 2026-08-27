@@ -62,6 +62,7 @@ public abstract class AbstractInputRecordProcessor<INPUT_KEY, INPUT_VALUE> exten
   private final AtomicReference<byte[]> processedRmd = new AtomicReference<>();
   private boolean firstRecord = true;
   private boolean enableUncompressedMaxRecordSizeLimit = false;
+  private boolean inputDeletesEnabled = false;
   private int maxRecordSizeBytes = VeniceWriter.UNLIMITED_MAX_RECORD_SIZE;
 
   protected final void processRecord(
@@ -134,6 +135,24 @@ public abstract class AbstractInputRecordProcessor<INPUT_KEY, INPUT_VALUE> exten
     }
 
     if (recordValue == null) {
+      if (inputDeletesEnabled) {
+        /**
+         * A null value with {@link VenicePushJobConstants#DELETE_FIELD_PROP} configured represents a
+         * DELETE tombstone. It carries no value to size-check or compress, so it is emitted directly and
+         * turned into a DELETE message in
+         * {@link AbstractPartitionWriter#extract(byte[], Iterator, DataWriterTaskTracker)}.
+         *
+         * Any incoming RMD is passed through untouched: with logical-timestamp reconciliation
+         * (timestamp.field), the record's event-time arrives here as an RMD payload attached by an
+         * earlier stage, and discarding it would silently downgrade the delete to produce-time
+         * conflict resolution. Without RMD, the partition writer emits a plain (wall-clock) delete.
+         */
+        dataWriterTaskTracker.trackKeySize(recordKey.length);
+        keyRef.set(recordKey);
+        valueRef.set(null);
+        rmdRef.set(recordRmd);
+        return true;
+      }
       LOGGER.warn("Received null record, skip.");
       dataWriterTaskTracker.trackEmptyRecord();
       return false;
@@ -252,6 +271,7 @@ public abstract class AbstractInputRecordProcessor<INPUT_KEY, INPUT_VALUE> exten
     this.enableUncompressedMaxRecordSizeLimit =
         props.getBoolean(VeniceWriter.ENABLE_UNCOMPRESSED_RECORD_SIZE_LIMIT, false);
     props.getOptionalInt(VeniceWriter.MAX_RECORD_SIZE_BYTES).ifPresent(i -> this.maxRecordSizeBytes = i);
+    this.inputDeletesEnabled = !props.getString(VenicePushJobConstants.DELETE_FIELD_PROP, "").isEmpty();
   }
 
   /**

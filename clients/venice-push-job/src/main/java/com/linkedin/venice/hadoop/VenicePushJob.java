@@ -31,6 +31,7 @@ import static com.linkedin.venice.vpj.VenicePushJobConstants.DEFAULT_POLL_STATUS
 import static com.linkedin.venice.vpj.VenicePushJobConstants.DEFAULT_RE_PUSH_REWIND_IN_SECONDS_OVERRIDE;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.DEFAULT_SSL_ENABLED;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.DEFER_VERSION_SWAP;
+import static com.linkedin.venice.vpj.VenicePushJobConstants.DELETE_FIELD_PROP;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.ENABLE_SSL;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.ENABLE_WRITE_COMPUTE;
 import static com.linkedin.venice.vpj.VenicePushJobConstants.EXTENDED_SCHEMA_VALIDITY_CHECK_ENABLED;
@@ -147,6 +148,7 @@ import com.linkedin.venice.schema.writecompute.WriteComputeOperation;
 import com.linkedin.venice.security.SSLFactory;
 import com.linkedin.venice.serialization.avro.AvroProtocolDefinition;
 import com.linkedin.venice.serialization.avro.InternalAvroSpecificSerializer;
+import com.linkedin.venice.spark.datawriter.jobs.AbstractDataWriterSparkJob;
 import com.linkedin.venice.spark.utils.RmdPushUtils;
 import com.linkedin.venice.status.PushJobDetailsStatus;
 import com.linkedin.venice.status.protocol.PushJobDetails;
@@ -384,6 +386,7 @@ public class VenicePushJob implements AutoCloseable {
     pushJobSettingToReturn.veniceControllerUrl = props.getString(VENICE_DISCOVER_URL_PROP);
     pushJobSettingToReturn.enableSSL = props.getBoolean(ENABLE_SSL, DEFAULT_SSL_ENABLED);
     pushJobSettingToReturn.rmdField = props.getOrDefault(RMD_FIELD_PROP, "");
+    pushJobSettingToReturn.deleteField = props.getOrDefault(DELETE_FIELD_PROP, "");
     if (pushJobSettingToReturn.enableSSL) {
       VPJSSLUtils.validateSslProperties(props);
     }
@@ -580,6 +583,19 @@ public class VenicePushJob implements AutoCloseable {
       Class objectClass = ReflectUtils.loadClass(dataWriterComputeJobClass);
       Validate.isAssignableFrom(DataWriterComputeJob.class, objectClass);
       pushJobSettingToReturn.dataWriterComputeJobClass = objectClass;
+    }
+
+    if (!pushJobSettingToReturn.deleteField.isEmpty()) {
+      if (!pushJobSettingToReturn.isIncrementalPush) {
+        throw new VeniceException(
+            DELETE_FIELD_PROP + " is only supported for incremental push jobs, since DELETE messages are"
+                + " produced to the real-time topic.");
+      }
+      if (!AbstractDataWriterSparkJob.class.isAssignableFrom(pushJobSettingToReturn.dataWriterComputeJobClass)) {
+        throw new VeniceException(
+            DELETE_FIELD_PROP + " is only supported in Spark data-writer mode, since the MapReduce shuffle"
+                + " cannot represent null values.");
+      }
     }
     return pushJobSettingToReturn;
   }

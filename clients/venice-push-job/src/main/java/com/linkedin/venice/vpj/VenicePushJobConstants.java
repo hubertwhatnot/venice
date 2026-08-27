@@ -28,6 +28,34 @@ public final class VenicePushJobConstants {
   public static final String KEY_FIELD_PROP = "key.field";
   public static final String VALUE_FIELD_PROP = "value.field";
   public static final String RMD_FIELD_PROP = "timestamp.field";
+  /**
+   * Whatnot fork extension (candidate for upstreaming): enables DELETE tombstones from file input
+   * for incremental pushes. Names a plain boolean column of the input schema (a sibling of the
+   * key/value fields, like {@link #RMD_FIELD_PROP}) that marks a record as a DELETE tombstone.
+   * Rows with the marker set are produced as DELETE messages to the real-time topic regardless of
+   * the value field's content; rows without it are normal puts, and a null value datum is then a
+   * REAL null value (serialized through the value schema, or rejected if the schema does not
+   * permit null) instead of being conflated with a tombstone. This makes deletes expressible on
+   * every store, including those whose value schema permits null at the root, without any union
+   * wrapping or {@link #SOURCE_ETL} involvement.
+   *
+   * <p>The marker is part of the push input transport only, typically emitted by whatever CDC
+   * plumbing produces the input files. It is excluded from value schema derivation, is never
+   * registered with the store, and never appears in what readers see. There is no default or
+   * reserved name: no column is treated as a marker unless this config names it, and since the
+   * marker is a top-level sibling of the key/value fields, it cannot collide with user data
+   * columns of the same name, which live inside the value record. It must exist in the input
+   * file schema when configured (per-row information can only travel in a column), and a
+   * configured-but-absent marker fails the job: silently treating every row as a put would drop
+   * all deletions.
+   *
+   * <p>Setting this config is the single switch for the whole feature: it enables the tombstone
+   * pass-through in the data writer pipeline and is only supported for incremental pushes (DELETE
+   * messages target the real-time topic) in Spark data-writer mode (the MapReduce shuffle cannot
+   * represent null values). Unset (the default), behavior is identical to stock VPJ: null-valued
+   * records are skipped.
+   */
+  public static final String DELETE_FIELD_PROP = "delete.field";
   public static final String DEFAULT_KEY_FIELD_PROP = "key";
   public static final String DEFAULT_VALUE_FIELD_PROP = "value";
   public static final String DEFAULT_RMD_FIELD_PROP = "rmd";

@@ -176,4 +176,124 @@ public class TestVeniceAvroRecordReader {
 
     return record;
   }
+
+  // ---- delete.field (explicit tombstone marker) ----
+
+  /** Input schema: {key: string, value: NameRecordV1 (non-nullable), deleted: boolean}. */
+  private static final Schema DELETE_MARKER_FILE_SCHEMA = new Schema.Parser().parse(
+      "{\"type\":\"record\",\"name\":\"Input\",\"fields\":[" + "{\"name\":\"key\",\"type\":\"string\"},"
+          + "{\"name\":\"value\",\"type\":" + TestWriteUtils.NAME_RECORD_V1_SCHEMA.toString() + "},"
+          + "{\"name\":\"deleted\",\"type\":\"boolean\"}]}");
+
+  private static GenericRecord deleteMarkerRecord(String key, boolean deleted) {
+    GenericRecord valueRecord = new GenericData.Record(TestWriteUtils.NAME_RECORD_V1_SCHEMA);
+    valueRecord.put("firstName", "FN");
+    valueRecord.put("lastName", "LN");
+    GenericRecord record = new GenericData.Record(DELETE_MARKER_FILE_SCHEMA);
+    record.put("key", key);
+    // Delete rows still carry a (dummy) value: the value field is non-nullable, and the reader must
+    // never deserialize it when the marker is set.
+    record.put("value", valueRecord);
+    record.put("deleted", deleted);
+    return record;
+  }
+
+  /**
+   * The explicit tombstone marker: rows with deleted=true produce null value bytes (which the
+   * data writer turns into DELETE messages when delete.field is configured), rows with deleted=false
+   * are normal puts. The value field keeps its plain non-nullable schema: no unions, no source.etl.
+   */
+  @Test
+  public void testDeleteFieldMarkerProducesNullValueBytes() {
+    VeniceAvroRecordReader recordReader = new VeniceAvroRecordReader(
+        DELETE_MARKER_FILE_SCHEMA,
+        "key",
+        "value",
+        DEFAULT_RMD_FIELD_PROP,
+        "deleted",
+        NONE,
+        null);
+
+    // Value schema derivation is untouched by the marker field
+    Assert.assertEquals(recordReader.getValueSchema(), TestWriteUtils.NAME_RECORD_V1_SCHEMA);
+
+    AvroWrapper<IndexedRecord> tombstone = new AvroWrapper<>(deleteMarkerRecord("k1", true));
+    Assert.assertNull(recordReader.getValueBytes(tombstone, NullWritable.get()));
+    Assert.assertNotNull(recordReader.getKeyBytes(tombstone, NullWritable.get()));
+
+    AvroWrapper<IndexedRecord> put = new AvroWrapper<>(deleteMarkerRecord("k2", false));
+    Assert.assertNotNull(recordReader.getValueBytes(put, NullWritable.get()));
+  }
+
+  /** A configured marker column that is absent from the input schema must fail loudly: silently
+   * treating every row as a put would drop all deletions. */
+  @Test(expectedExceptions = Exception.class, expectedExceptionsMessageRegExp = ".*deleted.*")
+  public void testDeleteFieldMissingFromSchemaFails() {
+    new VeniceAvroRecordReader(
+        STRING_TO_NAME_RECORD_V1_SCHEMA,
+        "key",
+        "value",
+        DEFAULT_RMD_FIELD_PROP,
+        "deleted",
+        NONE,
+        null);
+  }
+
+  /** The marker must be a plain boolean; any other type is a misconfiguration. */
+  @Test(expectedExceptions = Exception.class, expectedExceptionsMessageRegExp = ".*boolean.*")
+  public void testDeleteFieldMustBeBoolean() {
+    Schema fileSchema = new Schema.Parser().parse(
+        "{\"type\":\"record\",\"name\":\"Input\",\"fields\":[" + "{\"name\":\"key\",\"type\":\"string\"},"
+            + "{\"name\":\"value\",\"type\":\"string\"}," + "{\"name\":\"deleted\",\"type\":\"string\"}]}");
+    new VeniceAvroRecordReader(fileSchema, "key", "value", DEFAULT_RMD_FIELD_PROP, "deleted", NONE, null);
+  }
+
+  /**
+   * With the marker configured, a null value datum is a REAL null value, not a tombstone: it
+   * serializes through the value schema when the schema permits null (put-of-null stays
+   * expressible, unlike the null-value delete convention), and fails loudly when it does not.
+   */
+  @Test
+  public void testDeleteFieldDisambiguatesNullDatumFromTombstone() {
+    // Nullable-union value schema: put-of-null serializes to the null branch (real bytes)
+    Schema nullableValueFileSchema = new Schema.Parser().parse(
+        "{\"type\":\"record\",\"name\":\"Input\",\"fields\":[" + "{\"name\":\"key\",\"type\":\"string\"},"
+            + "{\"name\":\"value\",\"type\":[\"null\",\"string\"]}," + "{\"name\":\"deleted\",\"type\":\"boolean\"}]}");
+    VeniceAvroRecordReader nullableReader = new VeniceAvroRecordReader(
+        nullableValueFileSchema,
+        "key",
+        "value",
+        DEFAULT_RMD_FIELD_PROP,
+        "deleted",
+        NONE,
+        null);
+
+    GenericRecord putOfNull = new GenericData.Record(nullableValueFileSchema);
+    putOfNull.put("key", "k1");
+    putOfNull.put("value", null);
+    putOfNull.put("deleted", false);
+    byte[] serialized = nullableReader.getValueBytes(new AvroWrapper<>(putOfNull), NullWritable.get());
+    Assert.assertNotNull(serialized, "put-of-null must serialize to real bytes, not a tombstone");
+
+    GenericRecord tombstone = new GenericData.Record(nullableValueFileSchema);
+    tombstone.put("key", "k2");
+    tombstone.put("value", null);
+    tombstone.put("deleted", true);
+    Assert.assertNull(nullableReader.getValueBytes(new AvroWrapper<>(tombstone), NullWritable.get()));
+
+    // Non-nullable value schema: a null datum without the marker is corrupt input, not a delete
+    VeniceAvroRecordReader strictReader = new VeniceAvroRecordReader(
+        DELETE_MARKER_FILE_SCHEMA,
+        "key",
+        "value",
+        DEFAULT_RMD_FIELD_PROP,
+        "deleted",
+        NONE,
+        null);
+    GenericRecord nullWithoutMarker = new GenericData.Record(DELETE_MARKER_FILE_SCHEMA);
+    nullWithoutMarker.put("key", "k3");
+    nullWithoutMarker.put("value", null);
+    nullWithoutMarker.put("deleted", false);
+    Assert.assertThrows(() -> strictReader.getValueBytes(new AvroWrapper<>(nullWithoutMarker), NullWritable.get()));
+  }
 }

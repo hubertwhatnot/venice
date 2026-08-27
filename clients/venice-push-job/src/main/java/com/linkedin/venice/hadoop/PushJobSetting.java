@@ -162,6 +162,7 @@ public class PushJobSetting implements Serializable {
   public String keyField;
   public String valueField;
   public String rmdField;
+  public String deleteField;
 
   public Schema inputDataSchema;
   public String inputDataSchemaString;

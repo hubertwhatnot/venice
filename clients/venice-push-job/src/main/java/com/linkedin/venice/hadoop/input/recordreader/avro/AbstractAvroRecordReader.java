@@ -27,6 +27,7 @@ public abstract class AbstractAvroRecordReader<INPUT_KEY, INPUT_VALUE>
   private final int keyFieldPos;
   private final int valueFieldPos;
   private int rmdFieldPos;
+  private final int deleteFieldPos;
   private final Schema valueSchema;
 
   private final boolean generatePartialUpdateRecordFromInput;
@@ -45,10 +46,38 @@ public abstract class AbstractAvroRecordReader<INPUT_KEY, INPUT_VALUE>
       String rmdFieldStr,
       ETLValueSchemaTransformation etlValueSchemaTransformation,
       Schema updateSchema) {
+    this(dataSchema, keyFieldStr, valueFieldStr, rmdFieldStr, "", etlValueSchemaTransformation, updateSchema);
+  }
+
+  /**
+   * @param deleteFieldStr Field name of the explicit DELETE tombstone marker (a boolean sibling of
+   *          the key/value fields, like the rmd field), or empty when the input has no marker. When
+   *          configured, the field must exist and be a plain boolean: a configured-but-missing
+   *          marker would silently turn every delete into a put.
+   */
+  public AbstractAvroRecordReader(
+      Schema dataSchema,
+      String keyFieldStr,
+      String valueFieldStr,
+      String rmdFieldStr,
+      String deleteFieldStr,
+      ETLValueSchemaTransformation etlValueSchemaTransformation,
+      Schema updateSchema) {
     this.dataSchema = dataSchema;
     Schema.Field keyField = getField(dataSchema, keyFieldStr);
     keyFieldPos = keyField.pos();
     Schema keySchema = keyField.schema();
+
+    if (deleteFieldStr != null && !deleteFieldStr.isEmpty()) {
+      Schema.Field deleteField = getField(dataSchema, deleteFieldStr);
+      if (deleteField.schema().getType() != Schema.Type.BOOLEAN) {
+        throw new VeniceException(
+            "Delete marker field '" + deleteFieldStr + "' must be a plain boolean, got: " + deleteField.schema());
+      }
+      deleteFieldPos = deleteField.pos();
+    } else {
+      deleteFieldPos = -1;
+    }
 
     Schema rmdSchema = null;
     // The timestamp field is optional
@@ -135,6 +164,16 @@ public abstract class AbstractAvroRecordReader<INPUT_KEY, INPUT_VALUE>
   }
 
   protected abstract IndexedRecord getRecordDatum(INPUT_KEY inputKey, INPUT_VALUE inputValue);
+
+  @Override
+  protected boolean isDeleted(INPUT_KEY inputKey, INPUT_VALUE inputValue) {
+    return deleteFieldPos >= 0 && Boolean.TRUE.equals(getRecordDatum(inputKey, inputValue).get(deleteFieldPos));
+  }
+
+  @Override
+  protected boolean hasDeleteField() {
+    return deleteFieldPos >= 0;
+  }
 
   @Override
   public Object getAvroKey(INPUT_KEY inputKey, INPUT_VALUE inputValue) {

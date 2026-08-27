@@ -1,6 +1,11 @@
 package com.linkedin.venice.hadoop.task.datawriter;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
@@ -8,6 +13,7 @@ import static org.testng.Assert.assertNull;
 import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.pubsub.api.PubSubProducerCallback;
 import com.linkedin.venice.utils.VeniceProperties;
+import com.linkedin.venice.writer.PutMetadata;
 import com.linkedin.venice.writer.VeniceWriter;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
@@ -149,6 +155,47 @@ public class AbstractPartitionWriterTest {
     assertNull(message.getValueBytes()); // Delete
     assertEquals(message.getValueSchemaId(), 42);
     assertEquals(message.getRmdVersionId(), 7);
+  }
+
+  @Test
+  public void testDeleteMessageConstructorEmitsDeleteWithoutRmd() {
+    PubSubProducerCallback callback = mock(PubSubProducerCallback.class);
+    AbstractPartitionWriter.VeniceWriterMessage message =
+        AbstractPartitionWriter.VeniceWriterMessage.delete(DUMMY_DATA, callback);
+
+    assertNull(message.getValueBytes());
+    assertEquals(message.getKeyBytes(), DUMMY_DATA);
+
+    VeniceWriter<byte[], byte[], byte[]> writer = mock(VeniceWriter.class);
+    message.getConsumer().accept(writer);
+    verify(writer).delete(eq(DUMMY_DATA), eq(callback));
+    verify(writer, never())
+        .put(any(byte[].class), any(byte[].class), anyInt(), any(PubSubProducerCallback.class), any(PutMetadata.class));
+  }
+
+  @Test
+  public void testExtractNullValueEmitsDeleteWhenInputDeletesEnabled() throws Exception {
+    TestablePartitionWriter writer = createConfiguredWriter(10, 5);
+    setField(writer, "inputDeletesEnabled", true);
+
+    byte[] keyBytes = "test-key".getBytes();
+
+    AbstractPartitionWriter.VeniceRecordWithMetadata record =
+        new AbstractPartitionWriter.VeniceRecordWithMetadata(null, null);
+    Iterator<AbstractPartitionWriter.VeniceRecordWithMetadata> values = Collections.singletonList(record).iterator();
+
+    AbstractPartitionWriter.VeniceWriterMessage message =
+        writer.testExtract(keyBytes, values, mock(DataWriterTaskTracker.class));
+
+    assertNotNull(message);
+    assertEquals(message.getKeyBytes(), keyBytes);
+    assertNull(message.getValueBytes());
+
+    VeniceWriter<byte[], byte[], byte[]> veniceWriter = mock(VeniceWriter.class);
+    message.getConsumer().accept(veniceWriter);
+    verify(veniceWriter).delete(eq(keyBytes), any(PubSubProducerCallback.class));
+    verify(veniceWriter, never())
+        .put(any(byte[].class), any(byte[].class), anyInt(), any(PubSubProducerCallback.class), any(PutMetadata.class));
   }
 
   @Test
