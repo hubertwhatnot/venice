@@ -67,6 +67,7 @@ import static com.linkedin.venice.ConfigKeys.ROUTER_LONG_TAIL_RETRY_FOR_BATCH_GE
 import static com.linkedin.venice.ConfigKeys.ROUTER_LONG_TAIL_RETRY_FOR_SINGLE_GET_THRESHOLD_MS;
 import static com.linkedin.venice.ConfigKeys.ROUTER_LONG_TAIL_RETRY_MAX_ROUTE_FOR_MULTI_KEYS_REQ;
 import static com.linkedin.venice.ConfigKeys.ROUTER_MAX_CONCURRENT_SSL_HANDSHAKES;
+import static com.linkedin.venice.ConfigKeys.ROUTER_MAX_INITIAL_LINE_LENGTH;
 import static com.linkedin.venice.ConfigKeys.ROUTER_MAX_KEY_COUNT_IN_MULTIGET_REQ;
 import static com.linkedin.venice.ConfigKeys.ROUTER_MAX_OUTGOING_CONNECTION;
 import static com.linkedin.venice.ConfigKeys.ROUTER_MAX_OUTGOING_CONNECTION_PER_ROUTE;
@@ -157,6 +158,7 @@ public class VeniceRouterConfig implements RouterRetryConfig {
   private final int longTailRetryMaxRouteForMultiKeyReq;
   private final int maxKeyCountInMultiGetReq;
   private final int connectionLimit;
+  private final int maxInitialLineLength;
   private final ConnectionHandleMode connectionHandleMode;
   private final int httpClientPoolSize;
   private final int maxOutgoingConnPerRoute;
@@ -282,6 +284,7 @@ public class VeniceRouterConfig implements RouterRetryConfig {
       longTailRetryMaxRouteForMultiKeyReq = props.getInt(ROUTER_LONG_TAIL_RETRY_MAX_ROUTE_FOR_MULTI_KEYS_REQ, 2);
       maxKeyCountInMultiGetReq = props.getInt(ROUTER_MAX_KEY_COUNT_IN_MULTIGET_REQ, 500);
       connectionLimit = props.getInt(ROUTER_CONNECTION_LIMIT, 10000);
+      maxInitialLineLength = props.getInt(ROUTER_MAX_INITIAL_LINE_LENGTH, 4096);
       // When connection limit is breached, fail fast to client request by default.
       connectionHandleMode = ConnectionHandleMode.valueOf(
           props
@@ -516,6 +519,10 @@ public class VeniceRouterConfig implements RouterRetryConfig {
 
   public int getConnectionLimit() {
     return connectionLimit;
+  }
+
+  public int getMaxInitialLineLength() {
+    return maxInitialLineLength;
   }
 
   public ConnectionHandleMode getConnectionHandleMode() {

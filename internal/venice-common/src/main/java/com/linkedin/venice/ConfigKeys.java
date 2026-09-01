@@ -1350,6 +1350,12 @@ public class ConfigKeys {
    */
   public static final String ROUTER_MAX_KEY_COUNT_IN_MULTIGET_REQ = "router.max.key_count.in.multiget.req";
   public static final String ROUTER_CONNECTION_LIMIT = "router.connection.limit";
+  /**
+   * The max length in bytes of the HTTP request initial line (method + URI + protocol) the Router accepts.
+   * Single-get requests carry the Avro-serialized, Base64-encoded key in the URI, so stores with large keys
+   * may need a higher limit than the 4096-byte default.
+   */
+  public static final String ROUTER_MAX_INITIAL_LINE_LENGTH = "router.max.initial.line.length";
   public static final String ROUTER_CONNECTION_HANDLE_MODE = "router.connection.handle.mode";
   /**
    * The http client pool size being used in one Router;

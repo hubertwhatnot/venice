@@ -5,6 +5,7 @@ import static com.linkedin.venice.ConfigKeys.CLUSTER_TO_D2;
 import static com.linkedin.venice.ConfigKeys.KAFKA_BOOTSTRAP_SERVERS;
 import static com.linkedin.venice.ConfigKeys.LISTENER_PORT;
 import static com.linkedin.venice.ConfigKeys.LISTENER_SSL_PORT;
+import static com.linkedin.venice.ConfigKeys.ROUTER_MAX_INITIAL_LINE_LENGTH;
 import static com.linkedin.venice.ConfigKeys.ZOOKEEPER_ADDRESS;
 import static org.testng.Assert.assertEquals;
 
@@ -22,6 +23,16 @@ public class TestVeniceRouterConfig {
     Map<String, String> clusterToD2Map = routerConfig.getClusterToD2Map();
     assertEquals(clusterToD2Map.size(), 1);
     assertEquals(clusterToD2Map.get("blah"), "blahD2");
+  }
+
+  @Test
+  public void maxInitialLineLength() {
+    VeniceRouterConfig defaultConfig = new VeniceRouterConfig(getPropertyBuilderWithBasicConfigsFilledIn().build());
+    assertEquals(defaultConfig.getMaxInitialLineLength(), 4096);
+
+    VeniceRouterConfig overriddenConfig = new VeniceRouterConfig(
+        getPropertyBuilderWithBasicConfigsFilledIn().put(ROUTER_MAX_INITIAL_LINE_LENGTH, 16384).build());
+    assertEquals(overriddenConfig.getMaxInitialLineLength(), 16384);
   }
 
   private PropertyBuilder getPropertyBuilderWithBasicConfigsFilledIn() {
